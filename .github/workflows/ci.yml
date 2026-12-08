@@ -60,7 +60,7 @@ jobs:
           cargo llvm-cov report --summary-only >> "$GITHUB_STEP_SUMMARY" || true
           echo "### Python Coverage" >> "$GITHUB_STEP_SUMMARY"
           uv run pytest --cov=gbars --cov-report=term-missing --cov-report=xml:coverage/python.xml | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: codecov/codecov-action@v5
+      - uses: codecov/codecov-action@v7
         with:
           files: coverage/rust.lcov,coverage/python.xml
           fail_ci_if_error: false
