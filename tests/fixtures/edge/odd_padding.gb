@@ -1,0 +1,15 @@
+LOCUS       TEST_ODD                  10 bp    DNA     linear   BCT 01-JAN-2026   
+DEFINITION  Odd trailing spaces and   weird   wrapping.
+ACCESSION   TEST0007
+VERSION     TEST0007.1
+KEYWORDS    .
+SOURCE      Synthetic construct
+  ORGANISM  Synthetic construct
+            other sequences.
+FEATURES             Location/Qualifiers
+     source          1..10
+                     /organism="Synthetic construct"   
+                     /mol_type="genomic DNA"
+ORIGIN      
+        1 acgtacgtac   
+//

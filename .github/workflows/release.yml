@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify tag matches Cargo.toml and pyproject.toml versions
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          PY_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          echo "Tag=$TAG_VER Cargo=$CARGO_VER Py=$PY_VER"
+          test "$TAG_VER" = "$CARGO_VER"
+          test "$TAG_VER" = "$PY_VER"
+
+  cli-binaries:
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            native_completions: true
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            native_completions: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            native_completions: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            native_completions: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            native_completions: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            native_completions: true
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            native_completions: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl-tools (Linux musl only)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build gbars-cli
+        run: cargo build --release -p gbars-cli --target ${{ matrix.target }}
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          STAGE="gbars-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "$STAGE/completions"
+          cp "target/${{ matrix.target }}/release/gbars" "$STAGE/"
+          cp LICENSE-APACHE LICENSE-MIT README.md "$STAGE/"
+          if [ "${{ matrix.native_completions }}" = "true" ]; then
+            "$STAGE/gbars" completions bash > "$STAGE/completions/gbars.bash"
+            "$STAGE/gbars" completions zsh  > "$STAGE/completions/_gbars"
+            "$STAGE/gbars" completions fish > "$STAGE/completions/gbars.fish"
+          fi
+          mkdir -p release-assets
+          tar -czf "release-assets/${STAGE}.tar.gz" "$STAGE"
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $stage = "gbars-${env:GITHUB_REF_NAME}-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "$stage/completions" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/gbars.exe" "$stage/"
+          Copy-Item "LICENSE-APACHE", "LICENSE-MIT", "README.md" "$stage/"
+          if ("${{ matrix.native_completions }}" -eq "true") {
+            & "$stage/gbars.exe" completions powershell | Out-File -Encoding utf8 "$stage/completions/_gbars.ps1"
+          }
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          Compress-Archive -Path "$stage" -DestinationPath "release-assets/${stage}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: release-assets/*
+
+  python-wheels:
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+            sdist: true
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+            sdist: false
+          - os: macos-latest
+            target: aarch64
+            manylinux: ""
+            sdist: false
+          - os: macos-latest
+            target: x86_64
+            manylinux: ""
+            sdist: false
+          - os: windows-latest
+            target: x86_64
+            manylinux: ""
+            sdist: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist ${{ matrix.sdist && '--sdist' || '' }}
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*
+
+  github-release:
+    needs: [cli-binaries, python-wheels]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: all-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd all-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: all-assets/*
+          generate_release_notes: true
+
+  publish-pypi:
+    needs: python-wheels
+    if: vars.PUBLISH_PYPI == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

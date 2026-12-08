@@ -1,0 +1,26 @@
+[package]
+name = "gbars-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+description = "Core library for lossless GenBank and EMBL compression and random access"
+
+[dependencies]
+zstd.workspace = true
+rayon.workspace = true
+xxhash-rust.workspace = true
+thiserror.workspace = true
+flate2.workspace = true
+memchr.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "archive_bench"
+harness = false

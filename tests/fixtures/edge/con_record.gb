@@ -1,0 +1,14 @@
+LOCUS       TEST_CON               10000 bp    DNA     linear   CON 01-JAN-2026
+DEFINITION  Contig record with CONTIG and no ORIGIN.
+ACCESSION   TEST0004
+VERSION     TEST0004.1
+KEYWORDS    .
+SOURCE      Synthetic construct
+  ORGANISM  Synthetic construct
+            other sequences.
+FEATURES             Location/Qualifiers
+     source          1..10000
+                     /organism="Synthetic construct"
+                     /mol_type="genomic DNA"
+CONTIG      join(AAAA01000001.1:1..5000,gap(100),AAAA01000002.1:1..4900)
+//

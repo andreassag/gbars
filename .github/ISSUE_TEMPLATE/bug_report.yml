@@ -1,0 +1,26 @@
+name: Bug Report
+description: Report a bug, round-trip mismatch, or INSDC conformance issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: What happened vs. what you expected?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Commands, Python snippet, or accession ID (if public INSDC record)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: gbars version & OS
+      placeholder: "e.g. gbars 0.1.0, Ubuntu 24.04 x86_64"
+    validations:
+      required: true

@@ -1,0 +1,29 @@
+# Rust
+target/
+Cargo.lock
+
+# Python / uv / maturin
+.venv/
+*.so
+*.pyd
+*.dylib
+dist/
+build/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Coverage & Docs build outputs
+site/
+coverage/
+.coverage
+htmlcov/
+lcov.info
+
+# Downloaded INSDC spec texts (fetched via scripts/fetch_specs.sh)
+docs/specs/
+
+# Large test fixtures (fetched via scripts/fetch_fixtures.sh)
+tests/fixtures/large/

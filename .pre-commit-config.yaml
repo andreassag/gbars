@@ -1,0 +1,65 @@
+default_install_hook_types: [pre-commit, pre-push]
+
+repos:
+  - repo: local
+    hooks:
+      - id: file-hygiene
+        name: File hygiene (TOML, EOF newline, LF, conflict markers)
+        entry: uv run python scripts/check_hygiene.py
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: cargo-fmt
+        name: Rust format check (cargo fmt)
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: cargo-clippy
+        name: Rust lint (cargo clippy)
+        entry: cargo clippy --workspace --all-targets -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: ruff-check
+        name: Python lint (ruff check)
+        entry: uv run ruff check python/ tests/python/ scripts/
+        language: system
+        types: [python]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: ruff-format
+        name: Python format check (ruff format)
+        entry: uv run ruff format --check python/ tests/python/ scripts/
+        language: system
+        types: [python]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: mypy
+        name: Python type check (mypy)
+        entry: uv run mypy python/ tests/python/
+        language: system
+        types: [python]
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: cargo-test
+        name: Rust workspace tests (pre-push)
+        entry: cargo test --workspace
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: pytest
+        name: Python test suite (pre-push)
+        entry: uv run pytest
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

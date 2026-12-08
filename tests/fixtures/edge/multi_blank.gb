@@ -1,0 +1,31 @@
+LOCUS       TEST_MULTI1               10 bp    DNA     linear   BCT 01-JAN-2026
+DEFINITION  First record.
+ACCESSION   TEST0009A
+VERSION     TEST0009A.1
+KEYWORDS    .
+SOURCE      Synthetic construct
+  ORGANISM  Synthetic construct
+            other sequences.
+FEATURES             Location/Qualifiers
+     source          1..10
+                     /organism="Synthetic construct"
+                     /mol_type="genomic DNA"
+ORIGIN
+        1 aaaaaaaaaa
+//
+
+LOCUS       TEST_MULTI2               10 bp    DNA     linear   BCT 01-JAN-2026
+DEFINITION  Second record after blank line.
+ACCESSION   TEST0009B
+VERSION     TEST0009B.1
+KEYWORDS    .
+SOURCE      Synthetic construct
+  ORGANISM  Synthetic construct
+            other sequences.
+FEATURES             Location/Qualifiers
+     source          1..10
+                     /organism="Synthetic construct"
+                     /mol_type="genomic DNA"
+ORIGIN
+        1 cccccccccc
+//

@@ -1,0 +1,18 @@
+[package]
+name = "gbars-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+description = "Python bindings for gbars"
+
+[lib]
+name = "_gbars"
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+gbars-core.workspace = true
+pyo3.workspace = true

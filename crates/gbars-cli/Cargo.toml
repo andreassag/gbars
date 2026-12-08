@@ -1,0 +1,25 @@
+[package]
+name = "gbars-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+description = "CLI for gbars lossless GenBank and EMBL archive"
+
+[[bin]]
+name = "gbars"
+path = "src/main.rs"
+
+[[test]]
+name = "cli"
+path = "../../tests/integration/cli.rs"
+
+[dependencies]
+gbars-core.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

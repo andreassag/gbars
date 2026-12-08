@@ -1,0 +1,44 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request_target:
+    branches:
+      - main
+      - develop
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    name: Auto-merge Dependabot PR
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      (github.base_ref == 'main' || github.base_ref == 'develop')
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        if: env.ACT != 'true'
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Approve and enable auto-merge (minor & patch)
+        if: >-
+          env.ACT == 'true' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_USER: ${{ github.event.pull_request.user.login }}
+        run: |
+          if [ "${ACT:-}" = "true" ]; then
+            echo "[act dry-run] Verified Dependabot auto-merge trigger for ${PR_USER} -> ${BASE_REF} (${PR_URL})"
+            exit 0
+          fi
+          gh pr review --approve "$PR_URL"
+          gh pr merge --auto --squash "$PR_URL"

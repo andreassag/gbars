@@ -1,0 +1,22 @@
+GBSYN1.SEQ           Genetic Sequence Data Bank
+                          October 15 2026
+
+                NCBI-GenBank Flat File Release 274.0
+
+   Copyright Notice: Synthetic test preamble.
+
+LOCUS       TEST_PREAM                10 bp    DNA     linear   SYN 01-JAN-2026
+DEFINITION  Record with release preamble.
+ACCESSION   TEST0003
+VERSION     TEST0003.1
+KEYWORDS    .
+SOURCE      Synthetic construct
+  ORGANISM  Synthetic construct
+            other sequences.
+FEATURES             Location/Qualifiers
+     source          1..10
+                     /organism="Synthetic construct"
+                     /mol_type="genomic DNA"
+ORIGIN
+        1 acgtacgtac
+//

@@ -1,0 +1,5 @@
+* text=auto eol=lf
+tests/fixtures/edge/crlf.gb -text
+tests/fixtures/edge/non_utf8.gb -text
+*.gbp binary
+*.gz binary

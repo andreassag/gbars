@@ -1,0 +1,15 @@
+LOCUS       TEST_IUPAC                24 bp    DNA     linear   BCT 01-JAN-2026
+DEFINITION  IUPAC ambiguity codes and mixed case.
+ACCESSION   TEST0006
+VERSION     TEST0006.1
+KEYWORDS    .
+SOURCE      Synthetic construct
+  ORGANISM  Synthetic construct
+            other sequences.
+FEATURES             Location/Qualifiers
+     source          1..24
+                     /organism="Synthetic construct"
+                     /mol_type="genomic DNA"
+ORIGIN
+        1 ACGTnnnnnn rykmswbdhv ACgt
+//
