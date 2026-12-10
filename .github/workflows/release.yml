@@ -168,7 +168,6 @@ jobs:
 
   publish-pypi:
     needs: python-wheels
-    if: vars.PUBLISH_PYPI == 'true'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
