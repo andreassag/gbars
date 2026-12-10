@@ -3,6 +3,20 @@ name: Deploy Documentation
 on:
   push:
     branches: [main]
+    paths:
+      - "docs/**"
+      - "!docs/specs/**"
+      - "mkdocs.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "python/**"
+      - "crates/gbars-core/src/**"
+      - "crates/gbars-core/Cargo.toml"
+      - "crates/gbars-cli/src/**"
+      - "crates/gbars-cli/Cargo.toml"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:

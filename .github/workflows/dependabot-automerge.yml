@@ -5,6 +5,13 @@ on:
     branches:
       - main
       - develop
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/**"
+      - ".github/dependabot.yml"
 
 permissions:
   contents: write

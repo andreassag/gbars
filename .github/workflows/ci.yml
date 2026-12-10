@@ -3,7 +3,37 @@ name: CI
 on:
   push:
     branches: [main, develop]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "mkdocs.yml"
+      - "README.md"
+      - "crates/**"
+      - "python/**"
+      - "tests/**"
+      - "scripts/**"
+      - "docs/**"
+      - "!docs/specs/**"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "mkdocs.yml"
+      - "README.md"
+      - "crates/**"
+      - "python/**"
+      - "tests/**"
+      - "scripts/**"
+      - "docs/**"
+      - "!docs/specs/**"
+      - ".github/workflows/ci.yml"
 
 env:
   GIT_DEFAULT_HASH: sha256
@@ -25,7 +55,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny check
 
   python:
     runs-on: ubuntu-latest

@@ -3,8 +3,30 @@ name: CodeQL
 on:
   push:
     branches: [main, develop]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pyproject.toml"
+      - "crates/**"
+      - "python/**"
+      - "scripts/**/*.py"
+      - "tests/**"
+      - "!tests/fixtures/**"
+      - "fuzz/**"
+      - ".github/workflows/**"
   pull_request:
     branches: [main, develop]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pyproject.toml"
+      - "crates/**"
+      - "python/**"
+      - "scripts/**/*.py"
+      - "tests/**"
+      - "!tests/fixtures/**"
+      - "fuzz/**"
+      - ".github/workflows/**"
   schedule:
     - cron: "15 3 * * 1"
   workflow_dispatch:
