@@ -9,7 +9,7 @@ fuzz_target!(|data: &[u8]| {
         &[("fuzz.gb".to_string(), data.to_vec())],
         &CompressOptions {
             level: 3,
-            index_qualifiers: Vec::new(),
+            ..Default::default()
         },
     ) {
         let arch = Archive::from_bytes(gbp).expect("valid archive");

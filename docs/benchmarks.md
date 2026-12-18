@@ -1,34 +1,39 @@
 # Benchmarks
 
-Measured on Linux (`x86_64`) via `uv run python scripts/benchmark.py` (comparing `gbars` level 19 default and level 3 against `gzip -6`, `zstd -19`, and `xz -9`):
+Measured on Linux (`x86_64`) with release builds (`gbars` v0.2.0, level 19 default and level 3 vs `gzip -6` and `xz -9`):
 
 ## Compression Ratio & Throughput
 
 | Dataset | Tool | Raw (B) | Compressed (B) | Ratio vs Raw | vs gzip -6 | Comp Speed | Decomp Speed |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `NC_000913.3.gb` (*E. coli* K-12) | **gbars (L19)** | 11,450,917 | **1,508,450** | **7.59x** | **2.15x** | 12.3 MB/s | 56.9 MB/s |
-| `NC_000913.3.gb` (*E. coli* K-12) | gbars (L3) | 11,450,917 | 1,605,631 | 7.13x | 2.02x | 31.2 MB/s | 47.0 MB/s |
-| `NC_000913.3.gb` (*E. coli* K-12) | gzip -6 | 11,450,917 | 3,239,492 | 3.53x | 1.00x | 8.9 MB/s | 208.3 MB/s |
-| `NC_000913.3.gb` (*E. coli* K-12) | zstd -19 | 11,450,917 | 2,751,844 | 4.16x | 1.18x | 1.1 MB/s | 512.7 MB/s |
-| `NC_000913.3.gb` (*E. coli* K-12) | xz -9 | 11,450,917 | 2,547,408 | 4.50x | 1.27x | 1.2 MB/s | 68.6 MB/s |
-| `U00096.3.embl` (*E. coli* EMBL) | **gbars (L19)** | 10,980,605 | **1,425,516** | **7.70x** | **2.25x** | 13.4 MB/s | 56.5 MB/s |
-| `U00096.3.embl` (*E. coli* EMBL) | gbars (L3) | 10,980,605 | 1,495,977 | 7.34x | 2.14x | 33.3 MB/s | 52.4 MB/s |
-| `U00096.3.embl` (*E. coli* EMBL) | gzip -6 | 10,980,605 | 3,200,900 | 3.43x | 1.00x | 8.2 MB/s | 182.2 MB/s |
-| `U00096.3.embl` (*E. coli* EMBL) | zstd -19 | 10,980,605 | 2,727,418 | 4.03x | 1.17x | 1.1 MB/s | 528.9 MB/s |
-| `U00096.3.embl` (*E. coli* EMBL) | xz -9 | 10,980,605 | 2,559,960 | 4.29x | 1.25x | 1.2 MB/s | 67.8 MB/s |
-| `GCF_062107150.1.gbff` (38-contig WGS) | **gbars (L19)** | 7,022,574 | **828,363** | **8.48x** | **2.47x** | 9.3 MB/s | 69.3 MB/s |
-| `GCF_062107150.1.gbff` (38-contig WGS) | gbars (L3) | 7,022,574 | 869,098 | 8.08x | 2.36x | 36.5 MB/s | 68.9 MB/s |
-| `GCF_062107150.1.gbff` (38-contig WGS) | gzip -6 | 7,022,574 | 2,049,131 | 3.43x | 1.00x | 9.8 MB/s | 309.5 MB/s |
-| `GCF_062107150.1.gbff` (38-contig WGS) | zstd -19 | 7,022,574 | 1,683,859 | 4.17x | 1.22x | 1.6 MB/s | 791.8 MB/s |
-| `GCF_062107150.1.gbff` (38-contig WGS) | xz -9 | 7,022,574 | 1,535,272 | 4.57x | 1.33x | 1.5 MB/s | 84.0 MB/s |
-| `NC_045512.2.gb` (SARS-CoV-2) | **gbars (L19)** | 78,517 | **13,005** | **6.04x** | **1.95x** | 11.9 MB/s | 41.9 MB/s |
-| `NC_045512.2.gb` (SARS-CoV-2) | gbars (L3) | 78,517 | 13,213 | 5.94x | 1.92x | 27.8 MB/s | 47.2 MB/s |
-| `NC_045512.2.gb` (SARS-CoV-2) | gzip -6 | 78,517 | 25,316 | 3.10x | 1.00x | 10.9 MB/s | 226.1 MB/s |
-| `NC_045512.2.gb` (SARS-CoV-2) | zstd -19 | 78,517 | 22,696 | 3.46x | 1.12x | 2.5 MB/s | 525.8 MB/s |
-| `NC_045512.2.gb` (SARS-CoV-2) | xz -9 | 78,517 | 20,000 | 3.93x | 1.27x | 1.2 MB/s | 61.7 MB/s |
+| `NC_000913.3.gb` (*E. coli* K-12) | **gbars (L19)** | 11,450,917 | **1,278,428** | **8.96x** | **2.54x** | 19.9 MB/s | 87.5 MB/s |
+| `NC_000913.3.gb` (*E. coli* K-12) | gbars (L3) | 11,450,917 | 1,318,183 | 8.69x | 2.46x | 33.9 MB/s | 98.6 MB/s |
+| `NC_000913.3.gb` (*E. coli* K-12) | gzip -6 | 11,450,917 | 3,246,220 | 3.53x | 1.00x | 9.4 MB/s | 297.1 MB/s |
+| `NC_000913.3.gb` (*E. coli* K-12) | xz -9 | 11,450,917 | 2,547,408 | 4.50x | 1.27x | 1.6 MB/s | 79.9 MB/s |
+| `U00096.3.embl` (*E. coli* EMBL) | **gbars (L19)** | 10,980,605 | **1,260,342** | **8.71x** | **2.55x** | 16.2 MB/s | 73.8 MB/s |
+| `U00096.3.embl` (*E. coli* EMBL) | gbars (L3) | 10,980,605 | 1,302,209 | 8.43x | 2.46x | 35.0 MB/s | 75.1 MB/s |
+| `U00096.3.embl` (*E. coli* EMBL) | gzip -6 | 10,980,605 | 3,208,145 | 3.42x | 1.00x | 8.9 MB/s | 291.2 MB/s |
+| `U00096.3.embl` (*E. coli* EMBL) | xz -9 | 10,980,605 | 2,559,960 | 4.29x | 1.25x | 1.5 MB/s | 81.0 MB/s |
+| `GCF_062107150.1.gbff` (38-contig WGS) | **gbars (L19)** | 7,022,574 | **804,705** | **8.73x** | **2.56x** | 11.8 MB/s | 96.3 MB/s |
+| `GCF_062107150.1.gbff` (38-contig WGS) | gbars (L3) | 7,022,574 | 829,841 | 8.46x | 2.49x | 44.0 MB/s | 99.1 MB/s |
+| `GCF_062107150.1.gbff` (38-contig WGS) | gzip -6 | 7,022,574 | 2,063,221 | 3.40x | 1.00x | 10.2 MB/s | 282.0 MB/s |
+| `GCF_062107150.1.gbff` (38-contig WGS) | xz -9 | 7,022,574 | 1,535,272 | 4.57x | 1.34x | 1.9 MB/s | 76.9 MB/s |
+| `NC_045512.2.gb` (SARS-CoV-2) | **gbars (L19)** | 78,517 | **11,740** | **6.69x** | **2.07x** | 9.9 MB/s | 37.0 MB/s |
+| `NC_045512.2.gb` (SARS-CoV-2) | gbars (L3) | 78,517 | 11,901 | 6.60x | 2.04x | 21.2 MB/s | 39.6 MB/s |
+| `NC_045512.2.gb` (SARS-CoV-2) | gzip -6 | 78,517 | 24,265 | 3.24x | 1.00x | 9.2 MB/s | 69.4 MB/s |
+| `NC_045512.2.gb` (SARS-CoV-2) | xz -9 | 78,517 | 20,000 | 3.93x | 1.21x | 0.9 MB/s | 28.2 MB/s |
+| `sarscov2_200.gb` (200x SARS-CoV-2) | **gbars (L19)** | 10,738,353 | **63,891** | **168.07x** | **57.11x** | 14.3 MB/s | 160.4 MB/s |
+| `sarscov2_200.gb` (200x SARS-CoV-2) | gbars (L3) | 10,738,353 | 84,501 | 127.08x | 43.18x | 65.6 MB/s | 158.1 MB/s |
+| `sarscov2_200.gb` (200x SARS-CoV-2) | gzip -6 | 10,738,353 | 3,648,938 | 2.94x | 1.00x | 8.2 MB/s | 251.4 MB/s |
+| `sarscov2_200.gb` (200x SARS-CoV-2) | xz -9 | 10,738,353 | 127,348 | 84.32x | 28.65x | 5.2 MB/s | 656.3 MB/s |
+| `S_cerevisiae_R64.gbff` (17-chr yeast, 33 MB) | **gbars (L19)** | 33,027,759 | **4,226,205** | **7.81x** | **2.21x** | 10.7 MB/s | 132.4 MB/s |
+| `S_cerevisiae_R64.gbff` (17-chr yeast, 33 MB) | gbars (L3) | 33,027,759 | 4,490,983 | 7.35x | 2.08x | 47.1 MB/s | 128.1 MB/s |
+| `S_cerevisiae_R64.gbff` (17-chr yeast, 33 MB) | gzip -6 | 33,027,759 | 9,345,150 | 3.53x | 1.00x | 9.9 MB/s | 294.6 MB/s |
+| `S_cerevisiae_R64.gbff` (17-chr yeast, 33 MB) | xz -9 | 33,027,759 | 6,764,324 | 4.88x | 1.38x | 1.3 MB/s | 79.6 MB/s |
 
-## Random-Access Query Latency (`NC_000913.3.gb`, 11.45 MB)
+All six datasets achieved **0 feature fallbacks** and **0 sequence fallbacks** with 100% bit-for-bit round-trip fidelity (`XXH3-128` verified).
 
-- `gbars.open` + `fetch("NC_000913", 1000, 5000)`: **82.28 ms**
-- `gbars.open` + `query(feature="CDS", gene="rpoB")`: **62.60 ms**
-- `gzip.decompress` + `Bio.SeqIO.read` + feature scan: **677.24 ms**
+## Random-Access CLI Query & Fetch Latency
+
+- `NC_000913.3.gb` (11.45 MB): `gbars view --region NC_000913:1000-5000` in **47.6 ms**; `gbars view --feature CDS --gene rpoB --fasta --translate` in **25.1 ms**.
+- `S_cerevisiae_R64.gbff` (33.03 MB, 17 chromosomes): `gbars view --region NC_001133:10000-15000` in **16.8 ms**; `gbars view --feature CDS --gene ACT1 --fasta --translate` in **23.5 ms**.

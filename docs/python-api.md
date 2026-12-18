@@ -7,15 +7,20 @@ The `gbars` Python package wraps the Rust `gbars-core` engine via `PyO3` (`abi3-
 ```python
 import gbars
 
-# Compress multiple files and index an extra qualifier
+# Compress multiple files with thread control and index an extra qualifier
 gbars.compress(
     ["NC_045512.2.gb", "MN908947.3.embl"],
     "bundle.gbp",
     level=19,
+    threads=0,
+    index_mode="compact",
     index_qualifiers=["EC_number"],
 )
 
 with gbars.open("bundle.gbp") as arch:
+    # Verify block and full-file XXH3 checksums without writing files
+    arch.verify()
+
     # Iterate all records
     for rec in arch.records():
         print(rec.accession, rec.length, rec.organism)

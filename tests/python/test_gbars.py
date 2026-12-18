@@ -51,7 +51,7 @@ def test_open_fetch_query_and_feature_methods(tmp_path: Path) -> None:
         assert len(arch) == 1
         info = arch.info()
         assert info["record_count"] == 1
-        assert info["fallbacks"] == {"header": 0, "features": 0, "sequence": 0}
+        assert info["fallbacks"] == {"features": 0, "sequence": 0}
 
         recs = list(arch.records())
         assert len(recs) == 1

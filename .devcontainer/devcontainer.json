@@ -5,9 +5,10 @@
     "ghcr.io/devcontainers/features/rust:1": {},
     "ghcr.io/devcontainers/features/python:1": {},
     "ghcr.io/devcontainers-extra/features/actions-runner:1": {},
-    "ghcr.io/devcontainers-extra/features/mkdocs:2": {}
+    "ghcr.io/devcontainers-extra/features/mkdocs:2": {},
+    "ghcr.io/devcontainers-extra/features/uv:1": {}
 	},
-	"postCreateCommand": "sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pre-commit && pre-commit install",
+	"postCreateCommand": "sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pre-commit && pre-commit install && ARCH=$(uname -m) && VER=$(curl -fsSL https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/latest | python3 -c \"import json,sys; print(json.load(sys.stdin)['tag_name'])\") && PKG=\"cargo-deny-${VER}-${ARCH}-unknown-linux-musl\" && TMP=$(mktemp -d) && curl -fsSL \"https://github.com/EmbarkStudios/cargo-deny/releases/download/${VER}/${PKG}.tar.gz\" -o \"$TMP/${PKG}.tar.gz\" && curl -fsSL \"https://github.com/EmbarkStudios/cargo-deny/releases/download/${VER}/${PKG}.tar.gz.sha256\" -o \"$TMP/${PKG}.tar.gz.sha256\" && echo \"$(awk '{print $1}' \"$TMP/${PKG}.tar.gz.sha256\")  $TMP/${PKG}.tar.gz\" | sha256sum -c - && tar -xzf \"$TMP/${PKG}.tar.gz\" -C \"$TMP\" && sudo install -m 0755 \"$TMP/${PKG}/cargo-deny\" \"${CARGO_HOME:-/usr/local/cargo}/bin/cargo-deny\" && rm -rf \"$TMP\"",
 	"hostRequirements": {
 		"cpus": 2,
 		"memory": "4gb",

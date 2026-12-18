@@ -81,6 +81,29 @@ pub fn read_str(data: &[u8], pos: &mut usize) -> Result<String> {
     Ok(String::from_utf8_lossy(b).into_owned())
 }
 
+pub fn write_opt_str(s: Option<&str>, out: &mut Vec<u8>) {
+    match s {
+        Some(v) => {
+            out.push(1);
+            write_bytes(v.as_bytes(), out);
+        }
+        None => out.push(0),
+    }
+}
+
+pub fn read_opt_str(data: &[u8], pos: &mut usize) -> Result<Option<String>> {
+    if *pos >= data.len() {
+        return Err(GbarsError::InvalidArchive("EOF reading opt str".into()));
+    }
+    let tag = data[*pos];
+    *pos += 1;
+    if tag == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(read_str(data, pos)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

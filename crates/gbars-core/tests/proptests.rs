@@ -88,7 +88,7 @@ proptest! {
     fn prop_arbitrary_bytes_lossless(data in prop::collection::vec(any::<u8>(), 0..4096)) {
         let (gbp, _) = compress_files(
             &[("fuzz.gb".to_string(), data.clone())],
-            &CompressOptions { level: 3, index_qualifiers: vec![] },
+            &CompressOptions { level: 3, ..Default::default() },
         ).unwrap();
         let arch = Archive::from_bytes(gbp).unwrap();
         let out = arch.decompress_file(0).unwrap();

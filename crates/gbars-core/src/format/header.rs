@@ -36,19 +36,6 @@ pub struct EmblIdInfo {
     pub unit: String, // "BP." / "BP" / "AA"
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReferenceInfo {
-    pub number: String,
-    pub bases: Option<String>,
-    pub authors: Option<String>,
-    pub consortium: Option<String>,
-    pub title: Option<String>,
-    pub journal: Option<String>,
-    pub pubmed: Option<String>,
-    pub doi: Option<String>,
-    pub remark: Option<String>,
-}
-
 impl Header {
     pub fn first_value(&self, keyword: &str) -> Option<&str> {
         self.fields
@@ -60,6 +47,20 @@ impl Header {
     pub fn locus(&self) -> Option<LocusInfo> {
         let val = self.first_value("LOCUS")?;
         parse_locus(val)
+    }
+
+    pub fn topology(&self) -> String {
+        self.locus()
+            .map(|l| l.topology)
+            .or_else(|| self.embl_id().map(|id| id.topology))
+            .unwrap_or_else(|| "linear".into())
+    }
+
+    pub fn is_circular(&self) -> bool {
+        self.locus()
+            .map(|l| l.topology == "circular")
+            .or_else(|| self.embl_id().map(|id| id.topology == "circular"))
+            .unwrap_or(false)
     }
 
     pub fn embl_id(&self) -> Option<EmblIdInfo> {

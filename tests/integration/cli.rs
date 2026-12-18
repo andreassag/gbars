@@ -499,7 +499,7 @@ fn cli_default_output_and_keep_behavior() {
     // 1. Default compress without --output: creates .gbp and removes input
     let work_gb = dir.path().join("sample.gb");
     let expected_gbp = dir.path().join("sample.gbp");
-    let expected_gbk = dir.path().join("sample.gbk");
+    let expected_gb = dir.path().join("sample.gb");
     std::fs::copy(&src, &work_gb).unwrap();
 
     let st = Command::new(bin())
@@ -513,23 +513,23 @@ fn cli_default_output_and_keep_behavior() {
         "expected sample.gb to be removed by default"
     );
 
-    // 2. Default decompress without --output: creates .gbk and removes .gbp
+    // 2. Default decompress without --output: restores original .gb suffix and removes .gbp
     let st = Command::new(bin())
         .args(["decompress", expected_gbp.to_str().unwrap()])
         .status()
         .unwrap();
     assert!(st.success());
-    assert!(expected_gbk.exists(), "expected sample.gbk to be created");
+    assert!(expected_gb.exists(), "expected sample.gb to be restored");
     assert!(
         !expected_gbp.exists(),
         "expected sample.gbp to be removed by default"
     );
-    assert_eq!(std::fs::read(&expected_gbk).unwrap(), raw);
+    assert_eq!(std::fs::read(&expected_gb).unwrap(), raw);
 
     // 3. -k / --keep preserves inputs (both with default output and explicit -o / --output)
     let keep_gb = dir.path().join("keep_short.gb");
     let keep_gbp = dir.path().join("keep_short.gbp");
-    let keep_gbk = dir.path().join("keep_short.gbk");
+    let keep_gb_out = dir.path().join("keep_short_restored.gb");
     std::fs::copy(&src, &keep_gb).unwrap();
 
     assert!(
@@ -542,9 +542,20 @@ fn cli_default_output_and_keep_behavior() {
     assert!(keep_gb.exists(), "-k should keep input file on compress");
     assert!(keep_gbp.exists());
 
+    // Without -f, decompress refuses to overwrite existing keep_short.gb
+    assert!(
+        !Command::new(bin())
+            .args(["decompress", "--keep", keep_gbp.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(keep_gbp.exists());
+
+    // With -f, decompress overwrites keep_short.gb and keeps archive when --keep is set
     assert!(
         Command::new(bin())
-            .args(["decompress", "--keep", keep_gbp.to_str().unwrap()])
+            .args(["decompress", "--keep", "-f", keep_gbp.to_str().unwrap()])
             .status()
             .unwrap()
             .success()
@@ -553,8 +564,24 @@ fn cli_default_output_and_keep_behavior() {
         keep_gbp.exists(),
         "--keep should keep archive on decompress"
     );
-    assert!(keep_gbk.exists());
-    assert_eq!(std::fs::read(&keep_gbk).unwrap(), raw);
+    assert_eq!(std::fs::read(&keep_gb).unwrap(), raw);
+
+    // Also test explicit -o with --keep
+    assert!(
+        Command::new(bin())
+            .args([
+                "decompress",
+                "--keep",
+                keep_gbp.to_str().unwrap(),
+                "-o",
+                keep_gb_out.to_str().unwrap()
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(keep_gbp.exists());
+    assert_eq!(std::fs::read(&keep_gb_out).unwrap(), raw);
 
     // 4. Explicit --output without --keep removes input
     let custom_gb = dir.path().join("custom.gb");
@@ -592,19 +619,34 @@ fn cli_default_output_and_keep_behavior() {
     assert!(!custom_gbp.exists());
     assert_eq!(std::fs::read(&custom_gbk).unwrap(), raw);
 
-    // 5. Multi-file compress/decompress without --output fails without deleting inputs
+    // 5. Multi-file compress without --output compresses each independently (gzip/xz style)
     let m1 = dir.path().join("m1.gb");
     let m2 = dir.path().join("m2.gb");
     std::fs::copy(&src, &m1).unwrap();
     std::fs::copy(&src, &m2).unwrap();
     assert!(
-        !Command::new(bin())
-            .args(["compress", m1.to_str().unwrap(), m2.to_str().unwrap()])
+        Command::new(bin())
+            .args(["compress", "-k", m1.to_str().unwrap(), m2.to_str().unwrap()])
             .status()
             .unwrap()
             .success()
     );
-    assert!(m1.exists() && m2.exists());
+    assert!(dir.path().join("m1.gbp").exists() && dir.path().join("m2.gbp").exists());
+    // Decompress both independently (with -f since m1.gb/m2.gb still exist)
+    assert!(
+        Command::new(bin())
+            .args([
+                "decompress",
+                "-f",
+                dir.path().join("m1.gbp").to_str().unwrap(),
+                dir.path().join("m2.gbp").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(std::fs::read(&m1).unwrap(), raw);
+    assert_eq!(std::fs::read(&m2).unwrap(), raw);
 
     let multi_gbp = dir.path().join("multi.gbp");
     assert!(
@@ -635,7 +677,12 @@ fn cli_default_output_and_keep_behavior() {
     std::fs::copy(&src, &same_gbp).unwrap();
     assert!(
         !Command::new(bin())
-            .args(["compress", same_gbp.to_str().unwrap()])
+            .args([
+                "compress",
+                same_gbp.to_str().unwrap(),
+                "-o",
+                same_gbp.to_str().unwrap(),
+            ])
             .status()
             .unwrap()
             .success()
@@ -1051,7 +1098,7 @@ fn cli_compress_levels_edge_fixtures_and_gz() {
             .success()
     );
     assert!(!gz_default.exists());
-    assert!(dir.path().join("auto_gz.gb.gbp").exists());
+    assert!(dir.path().join("auto_gz.gbp").exists());
 
     let dup_in = dir.path().join("dup_in.gb");
     let dup_gbp = dir.path().join("dup_in.gbp");
@@ -1119,7 +1166,7 @@ fn cli_info_and_custom_index_qualifiers() {
     assert!(info_plain.status.success());
     let plain_s = String::from_utf8_lossy(&info_plain.stdout);
     assert!(plain_s.contains("Files: 1, Records: 1, Blocks:"));
-    assert!(plain_s.contains("Fallbacks: header="));
+    assert!(plain_s.contains("Fallbacks: features="));
     assert!(plain_s.contains("xxh3_128="));
     assert!(plain_s.contains("gzip_src=false"));
     assert!(!plain_s.contains("Indexed qualifiers:"));
@@ -1202,7 +1249,7 @@ fn cli_info_and_custom_index_qualifiers() {
     assert!(odd_info.status.success());
     assert!(
         String::from_utf8_lossy(&odd_info.stdout)
-            .contains("Fallbacks: header=0, features=0, sequence=1 (of 1 records)")
+            .contains("Fallbacks: features=0, sequence=1 (of 1 records)")
     );
 
     let empty_gbp = dir.path().join("empty.gbp");
@@ -1840,4 +1887,131 @@ fn cli_completions_all_shells_and_errors() {
 
     let bad = run_gbars(&["completions", "nushell"]);
     assert!(!bad.status.success());
+}
+
+#[test]
+fn cli_v020_suffix_rename_test_stdout_force_threads_noindex() {
+    let dir = tempdir().unwrap();
+    let gb_src = repo_root().join("tests/fixtures/NC_045512.2.gb");
+    let embl_src = repo_root().join("tests/fixtures/MN908947.3.embl");
+    let gz_src = repo_root().join("tests/fixtures/edge/NC_045512.2.gb.gz");
+    let gb_raw = std::fs::read(&gb_src).unwrap();
+    let embl_raw = std::fs::read(&embl_src).unwrap();
+
+    // 1. Rename-safe suffix restoration: file1.gbk -> file1.gbp -> rename file2.gbp -> file2.gbk
+    let f1 = dir.path().join("file1.gbk");
+    std::fs::copy(&gb_src, &f1).unwrap();
+    assert!(
+        run_gbars(&["compress", f1.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let f1_gbp = dir.path().join("file1.gbp");
+    let f2_gbp = dir.path().join("file2.gbp");
+    std::fs::rename(&f1_gbp, &f2_gbp).unwrap();
+    assert!(
+        run_gbars(&["decompress", f2_gbp.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read(dir.path().join("file2.gbk")).unwrap(), gb_raw);
+
+    // 2. EMBL restores .embl; numeric version dot NC_045512.2 appends .gbp and restores NC_045512.2
+    let foo_embl = dir.path().join("foo.embl");
+    std::fs::copy(&embl_src, &foo_embl).unwrap();
+    let ver_only = dir.path().join("NC_045512.2");
+    std::fs::copy(&gb_src, &ver_only).unwrap();
+    let gz_copy = dir.path().join("virus.gb.gz");
+    std::fs::copy(&gz_src, &gz_copy).unwrap();
+
+    assert!(
+        run_gbars(&[
+            "compress",
+            foo_embl.to_str().unwrap(),
+            ver_only.to_str().unwrap(),
+            gz_copy.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+    assert!(dir.path().join("foo.gbp").exists());
+    assert!(dir.path().join("NC_045512.2.gbp").exists());
+    assert!(dir.path().join("virus.gbp").exists());
+
+    assert!(
+        run_gbars(&[
+            "decompress",
+            dir.path().join("foo.gbp").to_str().unwrap(),
+            dir.path().join("NC_045512.2.gbp").to_str().unwrap(),
+            dir.path().join("virus.gbp").to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+    assert_eq!(std::fs::read(&foo_embl).unwrap(), embl_raw);
+    assert_eq!(std::fs::read(&ver_only).unwrap(), gb_raw);
+    assert_eq!(std::fs::read(dir.path().join("virus.gb")).unwrap(), gb_raw);
+
+    // 3. -c/--stdout implies --keep, -T threads, and --no-index
+    let c_gbp = dir.path().join("stdout_c.gbp");
+    let comp_c = run_gbars(&[
+        "compress",
+        "-c",
+        "-T",
+        "2",
+        "--no-index",
+        foo_embl.to_str().unwrap(),
+    ]);
+    assert!(comp_c.status.success());
+    assert!(foo_embl.exists(), "-c must imply --keep");
+    std::fs::write(&c_gbp, &comp_c.stdout).unwrap();
+
+    let info_ni = run_gbars(&["info", "-v", c_gbp.to_str().unwrap()]);
+    assert!(info_ni.status.success());
+    assert!(String::from_utf8_lossy(&info_ni.stdout).contains("Index mode: none"));
+
+    let dec_c = run_gbars(&["decompress", "-c", "-T", "2", c_gbp.to_str().unwrap()]);
+    assert!(dec_c.status.success());
+    assert!(c_gbp.exists(), "-c on decompress must imply --keep");
+    assert_eq!(dec_c.stdout, embl_raw);
+
+    // 4. Overwrite guard + -f/--force override
+    assert!(
+        !run_gbars(&[
+            "compress",
+            foo_embl.to_str().unwrap(),
+            "-o",
+            c_gbp.to_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        run_gbars(&[
+            "compress",
+            "-f",
+            "-k",
+            foo_embl.to_str().unwrap(),
+            "-o",
+            c_gbp.to_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+
+    // 5. `gbars test` passes on valid archive and fails on corrupted archive
+    assert!(
+        run_gbars(&["test", "-T", "2", c_gbp.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let mut bad_bytes = std::fs::read(&c_gbp).unwrap();
+    bad_bytes[24] ^= 0xFF;
+    let bad_gbp = dir.path().join("corrupt_blk.gbp");
+    std::fs::write(&bad_gbp, bad_bytes).unwrap();
+    assert!(
+        !run_gbars(&["test", bad_gbp.to_str().unwrap()])
+            .status
+            .success()
+    );
 }

@@ -8,8 +8,6 @@ const GC_PRT: &str = include_str!("../../data/gc.prt");
 
 #[derive(Debug, Clone)]
 pub struct GeneticCode {
-    pub id: u32,
-    pub name: String,
     /// 64-entry amino acid table indexed by `(b1 << 4) | (b2 << 2) | b3`
     /// where `T=0, C=1, A=2, G=3`.
     pub ncbieaa: [u8; 64],
@@ -34,7 +32,6 @@ impl GeneticCodes {
 
     fn parse(src: &str) -> Self {
         let mut tables = HashMap::new();
-        let mut cur_name: Option<String> = None;
         let mut cur_id: Option<u32> = None;
         let mut cur_ncbieaa: Option<[u8; 64]> = None;
         let mut cur_sncbieaa: Option<[u8; 64]> = None;
@@ -53,14 +50,9 @@ impl GeneticCodes {
                 continue;
             }
             if line == "{" {
-                cur_name = None;
                 cur_id = None;
                 cur_ncbieaa = None;
                 cur_sncbieaa = None;
-            } else if line.starts_with("name ") && cur_name.is_none() {
-                if let Some(q) = extract_quoted(line) {
-                    cur_name = Some(q);
-                }
             } else if let Some(rest) = line.strip_prefix("id ") {
                 let num_str = rest.trim().trim_end_matches(',').trim();
                 if let Ok(id) = num_str.parse::<u32>() {
@@ -82,15 +74,7 @@ impl GeneticCodes {
                 && let (Some(id), Some(ncbieaa), Some(sncbieaa)) =
                     (cur_id, cur_ncbieaa, cur_sncbieaa)
             {
-                tables.insert(
-                    id,
-                    GeneticCode {
-                        id,
-                        name: cur_name.take().unwrap_or_else(|| format!("Table {id}")),
-                        ncbieaa,
-                        sncbieaa,
-                    },
-                );
+                tables.insert(id, GeneticCode { ncbieaa, sncbieaa });
             }
         }
 

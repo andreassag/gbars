@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "gbars"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lossless GenBank and EMBL archive compressor with random-access slicing and Python bindings"
 readme = "README.md"
 requires-python = ">=3.10"

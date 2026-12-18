@@ -44,10 +44,10 @@ def bench_one(name: str, path: Path, tmp_dir: Path) -> None:
 
     # zstd -19
     t0 = time.perf_counter()
-    zs = gbars._zstd_compress(raw, 19)
+    zs = gbars._gbars._zstd_compress(raw, 19)
     zs_ct = time.perf_counter() - t0
     t0 = time.perf_counter()
-    _ = gbars._zstd_decompress(zs, len(raw))
+    _ = gbars._gbars._zstd_decompress(zs, len(raw))
     zs_dt = time.perf_counter() - t0
 
     # gbars (level 19 default, and level 3)

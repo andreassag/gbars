@@ -66,18 +66,15 @@ impl GlobalDict {
         }
         let np = read_uvarint(data, &mut pos)? as usize;
         let mut paragraphs = Vec::with_capacity(np);
-        let mut para_map = HashMap::with_capacity(np);
-        for i in 0..np {
-            let p = read_bytes(data, &mut pos)?.to_vec();
-            para_map.insert(p.clone(), i as u32);
-            paragraphs.push(p);
+        for _ in 0..np {
+            paragraphs.push(read_bytes(data, &mut pos)?.to_vec());
         }
         let mut symbols = SymbolDict::new();
         symbols.extend_from_extra(extra_feats, extra_quals);
         Ok(Self {
             symbols,
             paragraphs,
-            para_map,
+            para_map: HashMap::new(),
         })
     }
 }

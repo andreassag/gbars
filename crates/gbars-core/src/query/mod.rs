@@ -1,4 +1,4 @@
-use crate::format::{Feature, Record};
+use crate::format::Feature;
 
 #[derive(Debug, Clone, Default)]
 pub struct QueryFilter {
@@ -14,12 +14,15 @@ pub struct QueryFilter {
 
 impl QueryFilter {
     pub fn is_empty(&self) -> bool {
-        self.accession.is_none()
-            && self.feature_key.is_none()
-            && self.gene.is_none()
-            && self.locus_tag.is_none()
-            && self.product.is_none()
-            && self.qualifiers.is_empty()
+        self.accession.is_none() && !self.has_feature_predicates()
+    }
+
+    pub fn has_feature_predicates(&self) -> bool {
+        self.feature_key.is_some()
+            || self.gene.is_some()
+            || self.locus_tag.is_some()
+            || self.product.is_some()
+            || !self.qualifiers.is_empty()
     }
 }
 
@@ -77,6 +80,3 @@ pub fn feature_matches(feat: &Feature, filter: &QueryFilter) -> bool {
     }
     true
 }
-
-#[allow(dead_code)]
-fn _keep_record_import(_r: &Record) {}

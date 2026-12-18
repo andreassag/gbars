@@ -1,15 +1,21 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use gbars_core::container::index::IndexMode;
 use gbars_core::container::reader::Archive;
-use gbars_core::container::writer::{CompressOptions, compress_files};
+use gbars_core::container::writer::{
+    CompressOptions, InputFile, compress_inputs, write_file_atomic,
+};
 use gbars_core::container::{DEFAULT_ZSTD_LEVEL, StreamId};
 use gbars_core::format::convert::convert_record;
 use gbars_core::format::genbank::write_feature_lines_raw;
 use gbars_core::format::validate::{Severity, validate_bytes};
-use gbars_core::io::FlatFileFormat;
+use gbars_core::io::{
+    FlatFileFormat, derive_compress_output_and_suffix, derive_decompress_output_path,
+    extract_insdc_suffix,
+};
 use gbars_core::query::QueryFilter;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -39,36 +45,86 @@ impl From<FormatArg> for FlatFileFormat {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum, Default)]
+enum IndexModeArg {
+    #[default]
+    Compact,
+    None,
+}
+
+impl From<IndexModeArg> for IndexMode {
+    fn from(m: IndexModeArg) -> Self {
+        match m {
+            IndexModeArg::Compact => IndexMode::Compact,
+            IndexModeArg::None => IndexMode::None,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Compress one or more GenBank/EMBL files (or .gz / stdin '-') into a .gbp archive
+    /// Compress one or more GenBank/EMBL files (or .gz / stdin '-') into .gbp archive(s)
     Compress {
         /// Input file paths (or '-' for stdin)
         #[arg(required = true)]
         inputs: Vec<String>,
-        /// Output .gbp archive path (or '-' for stdout; defaults to input filename with .gbp)
-        #[arg(short = 'o', long = "output")]
+        /// Output .gbp archive path (bundles multiple inputs; '-' for stdout)
+        #[arg(short = 'o', long = "output", conflicts_with = "stdout")]
         output: Option<String>,
+        /// Write archive to stdout and keep input file(s)
+        #[arg(short = 'c', long = "stdout")]
+        stdout: bool,
         /// Keep input file(s) instead of removing them after compression
         #[arg(short = 'k', long = "keep")]
         keep: bool,
+        /// Force overwrite of existing files or binary output to a terminal
+        #[arg(short = 'f', long = "force")]
+        force: bool,
         /// Zstd compression level (1-22)
         #[arg(short, long, default_value_t = DEFAULT_ZSTD_LEVEL, value_parser = clap::value_parser!(i32).range(1..=22))]
         level: i32,
+        /// Worker thread count (0 = auto; overrides GBARS_THREADS)
+        #[arg(short = 'T', long = "threads")]
+        threads: Option<usize>,
+        /// Query index mode stored in the archive footer
+        #[arg(long = "index-mode", value_enum, default_value_t = IndexModeArg::Compact)]
+        index_mode: IndexModeArg,
+        /// Omit the lazy query index (shorthand for --index-mode none)
+        #[arg(long = "no-index", conflicts_with = "index_mode")]
+        no_index: bool,
         /// Additional qualifier name to index in the footer (repeatable)
         #[arg(long = "index-qualifier")]
         index_qualifiers: Vec<String>,
     },
-    /// Decompress a .gbp archive back to exact original byte-for-byte files
+    /// Decompress one or more .gbp archives back to exact original byte-for-byte files
     Decompress {
-        /// Input .gbp archive (or '-' for stdin)
-        input: String,
-        /// Output file, directory (for multi-file archives), or '-' for stdout (defaults to input filename with .gbk)
-        #[arg(short = 'o', long = "output")]
+        /// Input .gbp archive path(s) (or '-' for stdin)
+        #[arg(required = true)]
+        inputs: Vec<String>,
+        /// Output file, directory (for multi-file archives), or '-' for stdout
+        #[arg(short = 'o', long = "output", conflicts_with = "stdout")]
         output: Option<String>,
-        /// Keep the input .gbp archive instead of removing it after decompression
+        /// Write decompressed bytes to stdout and keep input archive(s)
+        #[arg(short = 'c', long = "stdout")]
+        stdout: bool,
+        /// Keep input .gbp archive(s) instead of removing them after decompression
         #[arg(short = 'k', long = "keep")]
         keep: bool,
+        /// Force overwrite of existing output file(s)
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+        /// Worker thread count (0 = auto; overrides GBARS_THREADS)
+        #[arg(short = 'T', long = "threads")]
+        threads: Option<usize>,
+    },
+    /// Verify block and full-file XXH3 checksums of .gbp archive(s) without writing files
+    Test {
+        /// Input .gbp archive path(s) (or '-' for stdin)
+        #[arg(required = true)]
+        inputs: Vec<String>,
+        /// Worker thread count (0 = auto; overrides GBARS_THREADS)
+        #[arg(short = 'T', long = "threads")]
+        threads: Option<usize>,
     },
     /// View records, region slices, or feature/qualifier queries without full decompression
     View {
@@ -176,84 +232,187 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Compress {
             inputs,
             output,
+            stdout,
             keep,
+            force,
             level,
+            threads,
+            index_mode,
+            no_index,
             index_qualifiers,
         } => {
-            let target = resolve_compress_output(&inputs, output)?;
-            if let OutputTarget::Path(ref out_path) = target {
-                ensure_distinct_output(&inputs, out_path)?;
-            }
-            let mut pairs = Vec::with_capacity(inputs.len());
-            for p in &inputs {
-                let data = read_all_input(p)?;
-                let name = if p == "-" {
-                    "stdin.gbk".to_string()
-                } else {
-                    Path::new(p)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| p.clone())
-                };
-                pairs.push((name, data));
-            }
+            let threads = resolve_threads(threads)?;
+            let eff_index_mode = if no_index {
+                IndexMode::None
+            } else {
+                index_mode.into()
+            };
             let opts = CompressOptions {
                 level,
+                threads,
+                index_mode: eff_index_mode,
                 index_qualifiers,
             };
-            let (bytes, _manifest) = compress_files(&pairs, &opts)?;
-            match target {
-                OutputTarget::Stdout => {
-                    io::stdout().write_all(&bytes)?;
+            let to_stdout = stdout || output.as_deref() == Some("-");
+            let eff_keep = keep || to_stdout;
+
+            if to_stdout {
+                if io::stdout().is_terminal() && !force {
+                    return Err(
+                        "refusing to write binary .gbp archive to a terminal; use -f/--force or -o <file>"
+                            .into(),
+                    );
                 }
-                OutputTarget::Path(out_path) => {
-                    fs::write(&out_path, &bytes)?;
-                    if !keep {
-                        remove_input_files(&inputs)?;
+                let items = load_input_files(&inputs)?;
+                let (bytes, _manifest) = compress_inputs(&items, &opts)?;
+                io::stdout().write_all(&bytes)?;
+            } else if let Some(out_str) = output {
+                // Explicit -o path bundles all inputs into a single archive
+                let out_path = PathBuf::from(&out_str);
+                ensure_distinct_output(&inputs, &out_path)?;
+                ensure_overwrite_allowed(&out_path, force)?;
+                let items = load_input_files(&inputs)?;
+                let (bytes, _manifest) = compress_inputs(&items, &opts)?;
+                write_file_atomic(&out_path, &bytes)?;
+                if !eff_keep {
+                    remove_input_files(&inputs)?;
+                }
+            } else {
+                // No -o and not -c: compress each input independently (gzip/xz style)
+                if inputs.len() == 1 && inputs[0] == "-" {
+                    if io::stdout().is_terminal() && !force {
+                        return Err(
+                            "refusing to write binary .gbp archive to a terminal; use -f/--force or -o <file>"
+                                .into(),
+                        );
+                    }
+                    let items = load_input_files(&inputs)?;
+                    let (bytes, _manifest) = compress_inputs(&items, &opts)?;
+                    io::stdout().write_all(&bytes)?;
+                } else {
+                    if inputs.iter().any(|p| p == "-") {
+                        return Err("cannot mix stdin '-' with multiple inputs without -o".into());
+                    }
+                    for p in &inputs {
+                        let inp_path = Path::new(p);
+                        let (out_path, suffix) = derive_compress_output_and_suffix(inp_path);
+                        ensure_distinct_output(std::slice::from_ref(p), &out_path)?;
+                        ensure_overwrite_allowed(&out_path, force)?;
+                        let data = fs::read(inp_path)?;
+                        let name = inp_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.clone());
+                        let items = [InputFile {
+                            filename: name,
+                            suffix: Some(suffix),
+                            bytes: data,
+                        }];
+                        let (bytes, _manifest) = compress_inputs(&items, &opts)?;
+                        write_file_atomic(&out_path, &bytes)?;
+                        if !eff_keep {
+                            fs::remove_file(inp_path)?;
+                        }
                     }
                 }
             }
         }
         Commands::Decompress {
-            input,
+            inputs,
             output,
+            stdout,
             keep,
+            force,
+            threads,
         } => {
-            let arch = open_archive(&input)?;
-            let nfiles = arch.manifest.files.len();
-            let target = resolve_decompress_output(&input, output, nfiles)?;
-            match target {
-                OutputTarget::Stdout => {
-                    let mut stdout = io::stdout().lock();
-                    for fid in 0..nfiles {
-                        let data = arch.decompress_file(fid)?;
-                        stdout.write_all(&data)?;
+            let threads = resolve_threads(threads)?;
+            let to_stdout = stdout || output.as_deref() == Some("-");
+            let eff_keep = keep || to_stdout;
+
+            if to_stdout {
+                let mut out = io::stdout().lock();
+                for inp in &inputs {
+                    let arch = open_archive(inp)?;
+                    for fid in 0..arch.manifest.files.len() {
+                        arch.decompress_file_to_writer(fid, threads, &mut out)?;
                     }
                 }
-                OutputTarget::Path(out_path) => {
-                    ensure_distinct_output(std::slice::from_ref(&input), &out_path)?;
-                    if nfiles == 1 && !out_path.is_dir() {
-                        let data = arch.decompress_file(0)?;
-                        if let Some(parent) = out_path.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(&out_path, &data)?;
+            } else if let Some(out_str) = output {
+                let out_path = PathBuf::from(&out_str);
+                if inputs.len() > 1 && !out_path.is_dir() {
+                    return Err(
+                        "--output must be an existing directory when decompressing multiple archives"
+                            .into(),
+                    );
+                }
+                for inp in &inputs {
+                    let arch = open_archive(inp)?;
+                    if arch.manifest.files.len() == 1 && !out_path.is_dir() {
+                        ensure_distinct_output(std::slice::from_ref(inp), &out_path)?;
+                        ensure_overwrite_allowed(&out_path, force)?;
+                        arch.write_file_atomic(0, &out_path, threads)?;
                     } else {
-                        fs::create_dir_all(&out_path)?;
-                        for (fid, f) in arch.manifest.files.iter().enumerate() {
-                            let data = arch.decompress_file(fid)?;
+                        for f in &arch.manifest.files {
                             let safe_name = Path::new(&f.filename)
                                 .file_name()
                                 .unwrap_or_else(|| std::ffi::OsStr::new("record.gbk"));
-                            fs::write(out_path.join(safe_name), &data)?;
+                            let dest = out_path.join(safe_name);
+                            ensure_distinct_output(std::slice::from_ref(inp), &dest)?;
+                            ensure_overwrite_allowed(&dest, force)?;
                         }
+                        arch.extract_to_path(&out_path, threads)?;
                     }
-                    if !keep && input != "-" {
-                        fs::remove_file(&input)?;
+                    if !eff_keep && inp != "-" {
+                        fs::remove_file(inp)?;
                     }
                 }
+            } else {
+                // No -o and not -c: decompress each archive independently using stored suffix
+                for inp in &inputs {
+                    if inp == "-" {
+                        let arch = open_archive(inp)?;
+                        let mut out = io::stdout().lock();
+                        for fid in 0..arch.manifest.files.len() {
+                            arch.decompress_file_to_writer(fid, threads, &mut out)?;
+                        }
+                        continue;
+                    }
+                    let arch = open_archive(inp)?;
+                    if arch.manifest.files.len() != 1 {
+                        return Err(
+                            "--output directory is required when decompressing a multi-file archive"
+                                .into(),
+                        );
+                    }
+                    let f = &arch.manifest.files[0];
+                    let out_path = derive_decompress_output_path(
+                        Path::new(inp),
+                        f.suffix.as_deref(),
+                        f.format,
+                    );
+                    ensure_distinct_output(std::slice::from_ref(inp), &out_path)?;
+                    ensure_overwrite_allowed(&out_path, force)?;
+                    arch.write_file_atomic(0, &out_path, threads)?;
+                    if !eff_keep {
+                        fs::remove_file(inp)?;
+                    }
+                }
+            }
+        }
+        Commands::Test { inputs, threads } => {
+            let threads = resolve_threads(threads)?;
+            let mut failed = false;
+            for p in &inputs {
+                match open_archive(p).and_then(|a| a.verify(threads)) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        eprintln!("error: {p}: {e}");
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                process::exit(1);
             }
         }
         Commands::View {
@@ -304,13 +463,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 qualifiers: parsed_quals,
             };
 
-            let has_feat_query = filter.feature_key.is_some()
-                || filter.gene.is_some()
-                || filter.locus_tag.is_some()
-                || filter.product.is_some()
-                || !filter.qualifiers.is_empty();
-
-            if has_feat_query {
+            if filter.has_feature_predicates() {
                 let hits = arch.query(&filter)?;
                 for hit in hits {
                     let acc_label = hit
@@ -382,8 +535,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 arch.index.blocks.len()
             );
             println!(
-                "Fallbacks: header={}, features={}, sequence={} (of {} records)",
-                arch.manifest.fallbacks.header_fallbacks,
+                "Fallbacks: features={}, sequence={} (of {} records)",
                 arch.manifest.fallbacks.feature_fallbacks,
                 arch.manifest.fallbacks.sequence_fallbacks,
                 arch.manifest.fallbacks.total_records
@@ -401,6 +553,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             if verbose {
+                println!("Index mode: {}", arch.index.index_mode.as_str());
                 println!(
                     "Indexed qualifiers: {}",
                     arch.index.indexed_qualifiers.join(", ")
@@ -436,50 +589,51 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-enum OutputTarget {
-    Stdout,
-    Path(PathBuf),
-}
-
-fn resolve_compress_output(
-    inputs: &[String],
-    output: Option<String>,
-) -> Result<OutputTarget, Box<dyn std::error::Error>> {
-    match output.as_deref() {
-        Some("-") => Ok(OutputTarget::Stdout),
-        Some(path) => Ok(OutputTarget::Path(PathBuf::from(path))),
-        None => {
-            if inputs.len() > 1 {
-                return Err("--output is required when compressing multiple input files".into());
-            }
-            let inp = &inputs[0];
-            if inp == "-" {
-                Ok(OutputTarget::Stdout)
-            } else {
-                Ok(OutputTarget::Path(Path::new(inp).with_extension("gbp")))
-            }
-        }
+fn resolve_threads(arg: Option<usize>) -> Result<usize, Box<dyn std::error::Error>> {
+    if let Some(n) = arg {
+        return Ok(n);
+    }
+    match std::env::var("GBARS_THREADS") {
+        Ok(v) if !v.trim().is_empty() => Ok(v.trim().parse::<usize>()?),
+        _ => Ok(0),
     }
 }
 
-fn resolve_decompress_output(
-    input: &str,
-    output: Option<String>,
-    nfiles: usize,
-) -> Result<OutputTarget, Box<dyn std::error::Error>> {
-    match output.as_deref() {
-        Some("-") => Ok(OutputTarget::Stdout),
-        Some(path) => Ok(OutputTarget::Path(PathBuf::from(path))),
-        None => {
-            if input == "-" {
-                Ok(OutputTarget::Stdout)
-            } else if nfiles != 1 {
-                Err("--output directory is required when decompressing a multi-file archive".into())
-            } else {
-                Ok(OutputTarget::Path(Path::new(input).with_extension("gbk")))
-            }
-        }
+fn load_input_files(inputs: &[String]) -> io::Result<Vec<InputFile>> {
+    let mut items = Vec::with_capacity(inputs.len());
+    for p in inputs {
+        let bytes = read_all_input(p)?;
+        let (filename, suffix) = if p == "-" {
+            ("stdin.gbk".to_string(), None)
+        } else {
+            let name = Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.clone());
+            let suf = extract_insdc_suffix(&name);
+            (name, Some(suf))
+        };
+        items.push(InputFile {
+            filename,
+            suffix,
+            bytes,
+        });
     }
+    Ok(items)
+}
+
+fn ensure_overwrite_allowed(
+    out_path: &Path,
+    force: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !force && out_path.exists() {
+        return Err(format!(
+            "output path '{}' already exists; pass -f/--force to overwrite",
+            out_path.display()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn normalize_for_cmp(p: &Path) -> PathBuf {
@@ -548,11 +702,7 @@ fn write_viewed_record(
             }
             converted.write_canonical(fmt, &mut buf);
         }
-        Some(fmt) => {
-            rec.write_original(&mut buf);
-            let _ = fmt;
-        }
-        None => {
+        _ => {
             rec.write_original(&mut buf);
         }
     }

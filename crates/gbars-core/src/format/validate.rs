@@ -1,6 +1,6 @@
 use crate::error::Result;
 use crate::format::Record;
-use crate::format::embl::count_bases;
+use crate::format::embl::format_sq_header;
 use crate::format::qualifier::{QualifierValueKind, is_known_feature_key, lookup_qualifier_kind};
 use crate::io::{FlatFileFormat, prepare_input, split_records};
 use std::fmt;
@@ -185,16 +185,7 @@ fn validate_record(filename: &str, rec_line: usize, rec: &Record, diags: &mut Ve
             });
         }
         if rec.format == FlatFileFormat::Embl {
-            let (a, c, g, t, o) = count_bases(&seq.residues);
-            let expected_sq = format!(
-                "SQ   Sequence {} BP; {} A; {} C; {} G; {} T; {} other;",
-                seq.residues.len(),
-                a,
-                c,
-                g,
-                t,
-                o
-            );
+            let expected_sq = format_sq_header(&seq.residues);
             if seq.header_line != expected_sq.as_bytes() {
                 diags.push(Diagnostic {
                     file: filename.to_string(),

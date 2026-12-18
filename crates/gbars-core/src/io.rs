@@ -1,7 +1,14 @@
 use crate::error::Result;
 use flate2::read::MultiGzDecoder;
 use memchr::memchr;
-use std::io::Read;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Recognized INSDC flat-file extensions replaced with `.gbp` on compression
+/// (and stored in `FileEntry::suffix` for rename-safe restoration).
+pub const KNOWN_INSDC_EXTENSIONS: &[&str] = &[
+    "gb", "gbk", "gbff", "gbf", "genbank", "gp", "gpff", "embl", "emb", "dat", "seq",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlatFileFormat {
@@ -16,6 +23,13 @@ impl FlatFileFormat {
             FlatFileFormat::Embl => "embl",
         }
     }
+
+    pub fn default_extension(self) -> &'static str {
+        match self {
+            FlatFileFormat::GenBank => "gbk",
+            FlatFileFormat::Embl => "embl",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -26,8 +40,6 @@ pub struct PreparedInput {
     pub was_gzip: bool,
     /// True if every `\n` in the uncompressed input was preceded by `\r` (and no lone `\r`).
     pub crlf: bool,
-    /// True if the uncompressed input did not end with a newline.
-    pub no_final_newline: bool,
     /// Uncompressed original size in bytes.
     pub original_size: usize,
     /// XXH3-128 checksum of the uncompressed original bytes (before LF normalization).
@@ -46,7 +58,6 @@ pub fn prepare_input(raw: &[u8]) -> Result<PreparedInput> {
 
     let original_size = uncompressed.len();
     let xxh3_128 = xxhash_rust::xxh3::xxh3_128(&uncompressed);
-    let no_final_newline = !uncompressed.is_empty() && !uncompressed.ends_with(b"\n");
 
     let crlf = is_uniform_crlf(&uncompressed);
     let normalized = if crlf {
@@ -59,7 +70,6 @@ pub fn prepare_input(raw: &[u8]) -> Result<PreparedInput> {
         normalized,
         was_gzip,
         crlf,
-        no_final_newline,
         original_size,
         xxh3_128,
     })
@@ -77,6 +87,144 @@ pub fn restore_original_bytes(normalized: &[u8], crlf: bool) -> Vec<u8> {
         out.push(b);
     }
     out
+}
+
+pub fn into_restored_bytes(normalized: Vec<u8>, crlf: bool) -> Vec<u8> {
+    if !crlf {
+        return normalized;
+    }
+    restore_original_bytes(&normalized, true)
+}
+
+pub fn write_restored_bytes(normalized: &[u8], crlf: bool, out: &mut impl Write) -> io::Result<()> {
+    if !crlf {
+        return out.write_all(normalized);
+    }
+    let mut pos = 0usize;
+    while pos < normalized.len() {
+        match memchr(b'\n', &normalized[pos..]) {
+            Some(rel) => {
+                out.write_all(&normalized[pos..pos + rel])?;
+                out.write_all(b"\r\n")?;
+                pos += rel + 1;
+            }
+            None => {
+                out.write_all(&normalized[pos..])?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strip a single trailing extension matching `ext` (ASCII case-insensitive) from `name`,
+/// returning `(stem, matched_original_ext)` if found.
+fn strip_ext_case_insensitive<'a>(name: &'a str, ext: &str) -> Option<(&'a str, &'a str)> {
+    let dot = name.rfind('.')?;
+    let actual = &name[dot + 1..];
+    if actual.eq_ignore_ascii_case(ext) && dot > 0 {
+        Some((&name[..dot], actual))
+    } else {
+        None
+    }
+}
+
+/// Derive the default `.gbp` output path and the original suffix to record in `FileEntry::suffix`.
+///
+/// - Strips an optional trailing `.gz` (case-insensitive) first.
+/// - If the remaining filename has an extension in [`KNOWN_INSDC_EXTENSIONS`], replaces it
+///   with `.gbp` and returns that exact original extension (preserving case).
+/// - Otherwise appends `.gbp` (preserving version dots like `NC_045512.2` -> `NC_045512.2.gbp`)
+///   and returns `String::new()`.
+pub fn derive_compress_output_and_suffix(input: &Path) -> (PathBuf, String) {
+    let file_name = input
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| input.to_string_lossy().into_owned());
+    let base_name = strip_ext_case_insensitive(&file_name, "gz")
+        .map(|(stem, _)| stem)
+        .unwrap_or(&file_name);
+
+    let (out_name, suffix) = if let Some(dot) = base_name.rfind('.') {
+        let ext = &base_name[dot + 1..];
+        if dot > 0
+            && KNOWN_INSDC_EXTENSIONS
+                .iter()
+                .any(|k| ext.eq_ignore_ascii_case(k))
+        {
+            (format!("{}.gbp", &base_name[..dot]), ext.to_string())
+        } else {
+            (format!("{base_name}.gbp"), String::new())
+        }
+    } else {
+        (format!("{base_name}.gbp"), String::new())
+    };
+
+    let out_path = match input.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(out_name),
+        _ => PathBuf::from(out_name),
+    };
+    (out_path, suffix)
+}
+
+/// Extract just the suffix to record in `FileEntry::suffix` for a filename.
+pub fn extract_insdc_suffix(filename: &str) -> String {
+    let name = Path::new(filename)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| filename.to_string());
+    let base_name = strip_ext_case_insensitive(&name, "gz")
+        .map(|(stem, _)| stem)
+        .unwrap_or(&name);
+    if let Some(dot) = base_name.rfind('.') {
+        let ext = &base_name[dot + 1..];
+        if dot > 0
+            && KNOWN_INSDC_EXTENSIONS
+                .iter()
+                .any(|k| ext.eq_ignore_ascii_case(k))
+        {
+            return ext.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Derive the default decompressed output path from the *current* archive path and stored suffix.
+///
+/// - Strips a trailing `.gbp` (case-insensitive) from `archive_path` if present.
+/// - `Some(ext)` with `!ext.is_empty()` -> `<stem>.<ext>`.
+/// - `Some("")` -> `<stem>` (or `<archive_path>.<format_default>` if archive did not end in `.gbp`).
+/// - `None` (stdin-sourced archive) -> `<stem>.<format_default>`.
+pub fn derive_decompress_output_path(
+    archive_path: &Path,
+    suffix: Option<&str>,
+    format: FlatFileFormat,
+) -> PathBuf {
+    let file_name = archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| archive_path.to_string_lossy().into_owned());
+    let (stem, had_gbp) = match strip_ext_case_insensitive(&file_name, "gbp") {
+        Some((s, _)) => (s, true),
+        None => (file_name.as_str(), false),
+    };
+
+    let out_name = match suffix {
+        Some(ext) if !ext.is_empty() => format!("{stem}.{ext}"),
+        Some(_) => {
+            if had_gbp {
+                stem.to_string()
+            } else {
+                format!("{stem}.{}", format.default_extension())
+            }
+        }
+        None => format!("{stem}.{}", format.default_extension()),
+    };
+
+    match archive_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(out_name),
+        _ => PathBuf::from(out_name),
+    }
 }
 
 fn is_uniform_crlf(data: &[u8]) -> bool {
@@ -123,55 +271,20 @@ pub struct SplitFile<'a> {
     pub detected_format: Option<FlatFileFormat>,
 }
 
-/// Detect format from the first non-blank line.
-pub fn detect_format(data: &[u8]) -> Option<FlatFileFormat> {
-    let mut pos = 0;
-    while pos < data.len() {
-        let end = memchr(b'\n', &data[pos..])
-            .map(|i| pos + i)
-            .unwrap_or(data.len());
-        let line = &data[pos..end];
-        let trimmed = trim_ascii_whitespace(line);
-        if !trimmed.is_empty() {
-            if line.starts_with(b"LOCUS       ") || line.starts_with(b"LOCUS ") || line == b"LOCUS"
-            {
-                return Some(FlatFileFormat::GenBank);
-            }
-            if line.starts_with(b"ID   ") {
-                return Some(FlatFileFormat::Embl);
-            }
-            // Keep scanning in case of release-file preamble before first LOCUS/ID
-        }
-        pos = if end < data.len() {
-            end + 1
-        } else {
-            data.len()
-        };
-    }
-    None
-}
-
 /// Split a LF-normalized flat file into preamble + records + inter-record gaps.
 /// Concatenating `preamble` + for each r in `records`: (r.raw + r.gap_after)
 /// reproduces `data` byte-for-byte.
 pub fn split_records(data: &[u8]) -> SplitFile<'_> {
-    let mut line_starts: Vec<(usize, usize)> = Vec::new();
-    let mut pos = 0;
-    while pos < data.len() {
-        let nl = memchr(b'\n', &data[pos..]).map(|i| pos + i);
-        let end_with_nl = nl.map(|i| i + 1).unwrap_or(data.len());
-        line_starts.push((pos, end_with_nl));
-        pos = end_with_nl;
-    }
-
     let mut preamble_end = data.len();
     let mut first_format = None;
     let mut records: Vec<(FlatFileFormat, usize, usize)> = Vec::new(); // (fmt, start, end)
 
-    let mut i = 0;
-    while i < line_starts.len() {
-        let (ls, le) = line_starts[i];
-        let line = strip_eol(&data[ls..le]);
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let end_with_nl = memchr(b'\n', &data[pos..])
+            .map(|i| pos + i + 1)
+            .unwrap_or(data.len());
+        let line = strip_eol(&data[pos..end_with_nl]);
         let fmt = if line.starts_with(b"LOCUS       ") || line.starts_with(b"LOCUS ") {
             Some(FlatFileFormat::GenBank)
         } else if line.starts_with(b"ID   ") {
@@ -183,28 +296,27 @@ pub fn split_records(data: &[u8]) -> SplitFile<'_> {
         if let Some(f) = fmt {
             if first_format.is_none() {
                 first_format = Some(f);
-                preamble_end = ls;
+                preamble_end = pos;
             }
-            let rec_start = ls;
-            let mut rec_end = le;
-            let mut j = i + 1;
-            let mut found_term = false;
-            while j < line_starts.len() {
-                let (js, je) = line_starts[j];
-                let jline = strip_eol(&data[js..je]);
-                rec_end = je;
+            let rec_start = pos;
+            let mut rec_end = end_with_nl;
+            let mut scan = end_with_nl;
+            while scan < data.len() {
+                let jend = memchr(b'\n', &data[scan..])
+                    .map(|i| scan + i + 1)
+                    .unwrap_or(data.len());
+                let jline = strip_eol(&data[scan..jend]);
+                rec_end = jend;
+                scan = jend;
                 if jline == b"//" {
-                    found_term = true;
-                    j += 1;
                     break;
                 }
-                j += 1;
             }
             records.push((f, rec_start, rec_end));
-            i = if found_term { j } else { line_starts.len() };
+            pos = scan;
             continue;
         }
-        i += 1;
+        pos = end_with_nl;
     }
 
     let preamble = &data[..preamble_end];
@@ -238,24 +350,6 @@ pub(crate) fn strip_eol(line: &[u8]) -> &[u8] {
     }
 }
 
-pub(crate) fn trim_ascii_whitespace(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b.is_ascii_whitespace() {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = s.last() {
-        if b.is_ascii_whitespace() {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,7 +359,6 @@ mod tests {
         let sample = b"Preamble\r\n\r\nLOCUS       A 10 bp DNA linear BCT 01-JAN-2026\r\n//\r\n\r\nLOCUS       B 10 bp DNA linear BCT 01-JAN-2026\r\n//";
         let prep = prepare_input(sample).unwrap();
         assert!(prep.crlf);
-        assert!(prep.no_final_newline);
         assert!(!prep.was_gzip);
         let split = split_records(&prep.normalized);
         assert_eq!(split.records.len(), 2);
@@ -275,7 +368,84 @@ mod tests {
             rebuilt.extend_from_slice(r.raw);
             rebuilt.extend_from_slice(r.gap_after);
         }
-        let restored = restore_original_bytes(&rebuilt, prep.crlf);
+        let restored = into_restored_bytes(rebuilt, prep.crlf);
         assert_eq!(restored, sample);
+    }
+
+    #[test]
+    fn suffix_and_rename_safe_output_paths() {
+        // Known extensions replaced with .gbp and suffix stored
+        let (out, suf) = derive_compress_output_and_suffix(Path::new("/tmp/file1.gbk"));
+        assert_eq!(out, PathBuf::from("/tmp/file1.gbp"));
+        assert_eq!(suf, "gbk");
+        // Renamed archive restores original suffix onto new stem
+        assert_eq!(
+            derive_decompress_output_path(
+                Path::new("/tmp/file2.gbp"),
+                Some(&suf),
+                FlatFileFormat::GenBank
+            ),
+            PathBuf::from("/tmp/file2.gbk")
+        );
+
+        let (out, suf) = derive_compress_output_and_suffix(Path::new("seq.embl"));
+        assert_eq!(out, PathBuf::from("seq.gbp"));
+        assert_eq!(suf, "embl");
+        assert_eq!(
+            derive_decompress_output_path(
+                Path::new("renamed.gbp"),
+                Some(&suf),
+                FlatFileFormat::Embl
+            ),
+            PathBuf::from("renamed.embl")
+        );
+
+        // .gz stripped first before checking INSDC extension
+        let (out, suf) = derive_compress_output_and_suffix(Path::new("NC_045512.2.gb.gz"));
+        assert_eq!(out, PathBuf::from("NC_045512.2.gbp"));
+        assert_eq!(suf, "gb");
+        assert_eq!(
+            derive_decompress_output_path(
+                Path::new("NC_045512.2.gbp"),
+                Some(&suf),
+                FlatFileFormat::GenBank
+            ),
+            PathBuf::from("NC_045512.2.gb")
+        );
+
+        // Numeric / unknown / missing extension appends .gbp and stores empty suffix
+        let (out, suf) = derive_compress_output_and_suffix(Path::new("NC_045512.2"));
+        assert_eq!(out, PathBuf::from("NC_045512.2.gbp"));
+        assert_eq!(suf, "");
+        assert_eq!(
+            derive_decompress_output_path(
+                Path::new("NC_045512.2.gbp"),
+                Some(&suf),
+                FlatFileFormat::GenBank
+            ),
+            PathBuf::from("NC_045512.2")
+        );
+
+        let (out, suf) = derive_compress_output_and_suffix(Path::new("ecoli"));
+        assert_eq!(out, PathBuf::from("ecoli.gbp"));
+        assert_eq!(suf, "");
+        assert_eq!(
+            derive_decompress_output_path(
+                Path::new("ecoli.gbp"),
+                Some(&suf),
+                FlatFileFormat::GenBank
+            ),
+            PathBuf::from("ecoli")
+        );
+
+        // Stdin-sourced archive (suffix = None) imputes from format
+        assert_eq!(
+            derive_decompress_output_path(Path::new("stream.gbp"), None, FlatFileFormat::GenBank),
+            PathBuf::from("stream.gbk")
+        );
+        assert_eq!(
+            derive_decompress_output_path(Path::new("stream.gbp"), None, FlatFileFormat::Embl),
+            PathBuf::from("stream.embl")
+        );
     }
 }

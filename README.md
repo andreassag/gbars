@@ -9,24 +9,26 @@
 
 **Lossless GenBank & EMBL archive compressor with random-access slicing, INSDC validation, and Python bindings.**
 
-`gbars` (`.gbp` format) is a Rust engine and Python package (`PyO3` / `abi3-py310`) that exploits biological and syntactic redundancy in INSDC flat files—achieving **7.6x–8.5x compression** (**2.15x–2.47x smaller than `gzip -6`**) while guaranteeing **100% bit-for-bit lossless round-trip** (`XXH3-128` verified) and **sub-100ms random-access queries** without full decompression.
+`gbars` (`.gbp` format) is a Rust engine and Python package (`PyO3` / `abi3-py310`) that exploits biological and syntactic redundancy in INSDC flat files—achieving **7.8x–9.0x compression on single/multi-chromosome genomes** (**2.2x–2.6x smaller than `gzip -6`**) and **168x on homologous viral cohorts** while guaranteeing **100% bit-for-bit lossless round-trip** (`XXH3-128` verified) and **sub-50ms random-access queries** without full decompression.
 
 ---
 
 ## Why `gbars`?
 
-- **Bit-for-Bit Lossless:** Exact byte-for-byte reconstruction of `.gb`/`.gbk`/`.gbff` and `.embl` files (preserving CRLF endings, missing final newlines, `.gz` uncompressed payloads, preambles, and formatting quirks).
-- **Domain-Specific Codecs:** 2-bit DNA + sparse IUPAC/case runs, CDS `/translation` elision via NCBI `gc.prt` (100% of *E. coli*'s 4,300 CDSs elide to 18 bytes), prefix+counter ID deltas, and typed `zstd` streams (default level **19**). See the [`.gbp` Format Spec](https://andreassag.github.io/gbars/format/).
-- **Instant Random Access:** Slice genomic regions (`--region ACC:START-END` / `arch.fetch(...)`) or query `/gene`, `/locus_tag`, `/protein_id`, `/db_xref`, and `/product` without decompressing the entire archive.
-- **INSDC Native:** Built against current INSDC specifications with `gbars validate` and `GenBank ↔ EMBL` conversion.
+- **Bit-for-Bit Lossless:** Exact byte-for-byte reconstruction of `.gb`/`.gbk`/`.gbff` and `.embl` files (preserving CRLF endings, missing final newlines, `.gz` uncompressed payloads, preambles, formatting quirks, and original extensions across renames).
+- **Domain-Specific Codecs:** 2-bit DNA with adaptive byte-aligned mode for homologous cohorts, CDS `/translation` elision via NCBI `gc.prt` (100% of *E. coli*'s 4,300 CDSs elide to 18 bytes), columnar locations with `SameAsPrev`, per-qualifier NUL-delimited ring-16 encoding, `/db_xref` prefix-delta coding, prefix+counter ID deltas, and typed `zstd` streams (default level **19**). See the [`.gbp` Format Spec](https://andreassag.github.io/gbars/format/).
+- **Instant Random Access:** Slice genomic regions (`--region ACC:START-END` / `arch.fetch(...)`) or query `/gene`, `/locus_tag`, `/protein_id`, `/db_xref`, and `/product` via a lazy compact hash + trigram Bloom index without decompressing the entire archive.
+- **INSDC Native:** Built against current INSDC specifications with `gbars validate`, `gbars test`, and `GenBank ↔ EMBL` conversion.
 
 | Dataset | `gbars` (L19) | `gzip -6` | `xz -9` | Ratio vs Raw | vs `gzip -6` |
 |---|---:|---:|---:|---:|---:|
-| `NC_000913.3.gb` (*E. coli* K-12, 11.45 MB) | **1.51 MB** | 3.24 MB | 2.55 MB | **7.59x** | **2.15x smaller** |
-| `U00096.3.embl` (*E. coli* EMBL, 10.98 MB) | **1.43 MB** | 3.20 MB | 2.56 MB | **7.70x** | **2.25x smaller** |
-| `GCF_062107150.1.gbff` (38-contig WGS, 7.02 MB) | **0.83 MB** | 2.05 MB | 1.54 MB | **8.48x** | **2.47x smaller** |
+| `NC_000913.3.gb` (*E. coli* K-12, 11.45 MB) | **1.28 MB** | 3.25 MB | 2.55 MB | **8.96x** | **2.54x smaller** |
+| `U00096.3.embl` (*E. coli* EMBL, 10.98 MB) | **1.26 MB** | 3.21 MB | 2.56 MB | **8.71x** | **2.55x smaller** |
+| `GCF_062107150.1.gbff` (38-contig WGS, 7.02 MB) | **0.80 MB** | 2.06 MB | 1.54 MB | **8.73x** | **2.56x smaller** |
+| `sarscov2_200.gb` (200x SARS-CoV-2, 10.74 MB) | **0.06 MB** | 3.65 MB | 0.13 MB | **168.07x** | **57.11x smaller** |
+| `S_cerevisiae_R64.gbff` (17-chr yeast, 33.03 MB) | **4.23 MB** | 9.35 MB | 6.76 MB | **7.81x** | **2.21x smaller** |
 
-*Random-access `arch.query(feature="CDS", gene="rpoB")` on E. coli takes **62.6 ms** vs **677.2 ms** for `gzip.decompress` + Biopython scan.* See [Full Benchmarks](https://andreassag.github.io/gbars/benchmarks/).
+*Random-access `gbars view --feature CDS --gene rpoB --fasta --translate` on E. coli takes **25.1 ms**, and `fetch` on 33 MB S. cerevisiae R64 takes **16.8 ms**.* See [Full Benchmarks](https://andreassag.github.io/gbars/benchmarks/).
 
 ---
 

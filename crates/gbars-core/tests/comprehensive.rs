@@ -248,6 +248,7 @@ fn custom_index_qualifier_and_unindexed_scan() {
     let opts = CompressOptions {
         level: 3,
         index_qualifiers: vec!["EC_number".into()],
+        ..Default::default()
     };
     let (gbp, _) = compress_files(&[("ec.gb".into(), raw)], &opts).unwrap();
     let arch = Archive::from_bytes(gbp).unwrap();
@@ -275,4 +276,86 @@ fn custom_index_qualifier_and_unindexed_scan() {
         })
         .unwrap();
     assert_eq!(scan_hits.len(), 1);
+}
+
+#[test]
+fn query_preserves_tag1_substitution_translation() {
+    // ATG (M) + GGN (G) + TAG (Pyl -> O) + GCT (A) + TGA (Sec -> U) + TAA (*)
+    // Stored /translation="MXOAU" differs at index 1 (G -> X) => tag 1 (Substitutions)
+    let seq = "atggggtaggcttgataa";
+    let extra = "     CDS             1..18\n\
+                 \x20                    /gene=\"subT\"\n\
+                 \x20                    /transl_table=11\n\
+                 \x20                    /transl_except=(pos:7..9,aa:Pyl)\n\
+                 \x20                    /transl_except=(pos:13..15,aa:Sec)\n\
+                 \x20                    /translation=\"MXOAU\"\n";
+    let raw = minimal_gb(seq, extra, "linear");
+    let (gbp, _) = compress_files(
+        &[("sub.gb".into(), raw)],
+        &CompressOptions {
+            level: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let arch = Archive::from_bytes(gbp).unwrap();
+    let hits = arch
+        .query(&QueryFilter {
+            feature_key: Some("CDS".into()),
+            gene: Some("subT".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    let tr = hits[0]
+        .feature
+        .qualifiers
+        .iter()
+        .find(|q| q.name == "translation")
+        .and_then(|q| q.value.as_deref());
+    assert_eq!(tr, Some("MXOAU"));
+}
+
+#[test]
+fn external_seqchunk_windowed_fetch_across_boundary() {
+    // 1,100,000 bp circular genome spanning 2 SeqChunk blocks (1M + 100k)
+    let total = 1_100_000usize;
+    let mut seq = vec![b'a'; total];
+    // Place a 12 bp CDS across the 1,000,000 bp boundary: 999,997..1,000,008 -> ATG GCT TGG TAA (MW)
+    let motif = b"atggcttggtaa";
+    seq[999_996..1_000_008].copy_from_slice(motif);
+    let seq_str = std::str::from_utf8(&seq).unwrap();
+    let extra = "     CDS             999997..1000008\n\
+                 \x20                    /gene=\"spanB\"\n\
+                 \x20                    /transl_table=11\n\
+                 \x20                    /translation=\"MAW\"\n";
+    let raw = minimal_gb(seq_str, extra, "circular");
+    let (gbp, manifest) = compress_files(
+        &[("big.gb".into(), raw.clone())],
+        &CompressOptions {
+            level: 1,
+            threads: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest.fallbacks.feature_fallbacks, 0);
+    assert_eq!(manifest.fallbacks.sequence_fallbacks, 0);
+
+    let arch = Archive::from_bytes(gbp).unwrap();
+    assert_eq!(arch.index.records[0].seq_chunks.len(), 2);
+
+    // Windowed fetch across the 1M chunk boundary
+    let sliced = arch
+        .fetch("TEST0001", Some(999_990), Some(1_000_020))
+        .unwrap();
+    assert_eq!(sliced.sequence_len(), 31);
+    let sres = std::str::from_utf8(&sliced.sequence.as_ref().unwrap().residues).unwrap();
+    assert_eq!(&sres[7..19], "atggcttggtaa");
+    // source feature must be clamped to 1..31
+    let src_feat = sliced.features.iter().find(|f| f.key == "source").unwrap();
+    assert_eq!(src_feat.location.span(), Some((1, 31)));
+
+    // Verify full streaming checksum verification
+    arch.verify(2).unwrap();
 }

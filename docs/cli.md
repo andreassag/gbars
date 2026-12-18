@@ -1,32 +1,48 @@
 # CLI Reference
 
-`gbars` provides six subcommands: `compress`, `decompress`, `view`, `info`, `validate`, and `completions`.
+`gbars` provides seven subcommands: `compress`, `decompress`, `test`, `view`, `info`, `validate`, and `completions`.
 
 ## `gbars compress`
 
-Compress one or more GenBank or EMBL files into a `.gbp` archive.
+Compress one or more GenBank or EMBL files into `.gbp` archive(s).
 
 ```bash
 gbars compress [OPTIONS] <INPUTS>...
 ```
 
 - `<INPUTS>...`: One or more `.gb`, `.gbk`, `.gbff`, `.embl`, `.gz` files, or `-` for `stdin`.
-- `-o, --output <OUTPUT>`: Output `.gbp` path or `-` for `stdout` (optional for single-file input; defaults to input filename with `.gbp` extension, or `stdout` for `-`). Required when compressing multiple input files.
+- `-o, --output <OUTPUT>`: Output `.gbp` path (bundles multiple inputs into one archive) or `-` for `stdout`. When omitted (and not `-c`), each input is compressed independently: known INSDC extensions (`.gb`, `.gbk`, `.gbff`, `.gbf`, `.genbank`, `.gp`, `.gpff`, `.embl`, `.emb`, `.dat`, `.seq`, after stripping optional `.gz`) are replaced with `.gbp` and stored in `FileEntry::suffix`; unknown, numeric (e.g. `NC_045512.2`), or missing extensions append `.gbp`.
+- `-c, --stdout`: Write archive bytes to `stdout` and imply `--keep`.
 - `-k, --keep`: Keep input file(s) instead of removing them after compression (ignored for `stdin`/`stdout`).
+- `-f, --force`: Allow overwriting existing output files or writing binary `.gbp` data to an interactive terminal.
 - `-l, --level <LEVEL>`: `zstd` compression level `1–22` (default: `19`).
+- `-T, --threads <N>`: Worker thread count (`0` = auto; falls back to `GBARS_THREADS` environment variable).
+- `--index-mode <compact|none>`: Lazy query index mode stored in the footer (default: `compact`).
+- `--no-index`: Shorthand for `--index-mode none`.
 - `--index-qualifier <NAME>`: Additional qualifier name to index in the footer (repeatable).
 
 ## `gbars decompress`
 
-Decompress a `.gbp` archive back to exact original uncompressed bytes, verifying `XXH3-128` checksums.
+Decompress one or more `.gbp` archives back to exact original uncompressed bytes using atomic temp-file writes and verifying block + `XXH3-128` file checksums.
 
 ```bash
-gbars decompress [OPTIONS] <INPUT>
+gbars decompress [OPTIONS] <INPUTS>...
 ```
 
-- `<INPUT>`: Input `.gbp` archive or `-` for `stdin`.
-- `-o, --output <OUTPUT>`: Output file path (single-file archive), output directory (multi-file archive), or `-` for `stdout` (optional for single-file archives; defaults to input filename with `.gbk` extension, or `stdout` for `-`). Required for multi-file archives.
-- `-k, --keep`: Keep the input `.gbp` archive instead of removing it after decompression (ignored for `stdin`/`stdout`).
+- `<INPUTS>...`: One or more `.gbp` archives or `-` for `stdin`.
+- `-o, --output <OUTPUT>`: Output file path (single-file archive), output directory (multi-file archive or multiple `.gbp` inputs), or `-` for `stdout`. When omitted (and not `-c`), each single-file archive restores its original stored `suffix` onto the *current* archive stem (e.g., `file1.gbk` → `file1.gbp` → renamed `file2.gbp` → `file2.gbk`; `stdin`-sourced archives impute `.gbk`/`.embl`). Bundled multi-file archives require `-o <DIR>`.
+- `-c, --stdout`: Write decompressed bytes to `stdout` and imply `--keep`.
+- `-k, --keep`: Keep the input `.gbp` archive(s) instead of removing them after decompression (ignored for `stdin`/`stdout`).
+- `-f, --force`: Allow overwriting existing output file(s).
+- `-T, --threads <N>`: Worker thread count (`0` = auto; falls back to `GBARS_THREADS`).
+
+## `gbars test`
+
+Verify every block checksum (`XXH3-64`) and full-file checksum (`XXH3-128`) in streaming memory without writing output files. Exits with code `1` if any archive fails verification.
+
+```bash
+gbars test [-T <N>] <INPUTS>...
+```
 
 ## `gbars view`
 
@@ -42,7 +58,7 @@ gbars view [OPTIONS] <INPUT>
 - `--gene <NAME>`: Exact match on `/gene`.
 - `--locus-tag <TAG>`: Exact match on `/locus_tag`.
 - `--product <TEXT>`: Case-insensitive substring match on `/product`.
-- `--qualifier <NAME=VALUE>`: Exact match on any qualifier (repeatable; uses footer index if indexed, else block scan).
+- `--qualifier <NAME=VALUE>`: Exact match on any qualifier (repeatable; uses lazy footer hash index if indexed, else metadata-only block scan).
 - `--features-only`: Print only matching feature-table entries.
 - `--fasta`: Print spliced nucleotide sequences in FASTA format.
 - `--translate`: With `--fasta`, print translated protein sequences.
@@ -56,7 +72,7 @@ Display archive size, compression ratio, file/record/block counts, `XXH3-128` ch
 gbars info [--verbose] <INPUT>
 ```
 
-With `--verbose`, also prints indexed qualifiers and the per-stream compressed byte breakdown.
+With `--verbose`, also prints `index_mode`, indexed qualifiers, and the per-stream compressed byte breakdown.
 
 ## `gbars validate`
 

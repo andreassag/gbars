@@ -28,7 +28,7 @@ fn base_to_2bit(b: u8) -> Option<u8> {
 }
 
 #[inline]
-fn twobit_to_base(bits: u8, upper: bool) -> u8 {
+const fn twobit_to_base_const(bits: u8, upper: bool) -> u8 {
     match (bits & 3, upper) {
         (0, false) => b'a',
         (1, false) => b'c',
@@ -38,9 +38,28 @@ fn twobit_to_base(bits: u8, upper: bool) -> u8 {
         (1, true) => b'C',
         (2, true) => b'G',
         (3, true) => b'T',
-        _ => unreachable!(),
+        _ => b'n',
     }
 }
+
+const fn build_lut(upper: bool) -> [[u8; 4]; 256] {
+    let mut table = [[0u8; 4]; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let b = byte as u8;
+        table[byte] = [
+            twobit_to_base_const(b & 3, upper),
+            twobit_to_base_const((b >> 2) & 3, upper),
+            twobit_to_base_const((b >> 4) & 3, upper),
+            twobit_to_base_const((b >> 6) & 3, upper),
+        ];
+        byte += 1;
+    }
+    table
+}
+
+const LUT_LOWER: [[u8; 4]; 256] = build_lut(false);
+const LUT_UPPER: [[u8; 4]; 256] = build_lut(true);
 
 fn is_nucleotide_like(residues: &[u8]) -> bool {
     if residues.is_empty() {
@@ -55,7 +74,11 @@ fn is_nucleotide_like(residues: &[u8]) -> bool {
 }
 
 pub fn encode_residues(residues: &[u8]) -> EncodedDna {
-    if !is_nucleotide_like(residues) {
+    encode_residues_with_mode(residues, false)
+}
+
+pub fn encode_residues_with_mode(residues: &[u8], force_raw: bool) -> EncodedDna {
+    if force_raw || !is_nucleotide_like(residues) {
         return EncodedDna {
             is_raw: true,
             len: residues.len(),
@@ -152,10 +175,20 @@ pub fn decode_residues(enc: &EncodedDna) -> Result<Vec<u8>> {
             "corrupt 2-bit DNA packed length".into(),
         ));
     }
+    let lut = if enc.default_upper {
+        &LUT_UPPER
+    } else {
+        &LUT_LOWER
+    };
     let mut out = Vec::with_capacity(enc.len);
-    for i in 0..enc.len {
-        let bits = (enc.packed[i >> 2] >> ((i & 3) * 2)) & 3;
-        out.push(twobit_to_base(bits, enc.default_upper));
+    let full_bytes = enc.len >> 2;
+    for &byte in &enc.packed[..full_bytes] {
+        out.extend_from_slice(&lut[byte as usize]);
+    }
+    let rem = enc.len & 3;
+    if rem > 0 {
+        let last = enc.packed[full_bytes];
+        out.extend_from_slice(&lut[last as usize][..rem]);
     }
 
     let mut pos = 0usize;

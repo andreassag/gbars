@@ -11,7 +11,9 @@ pub const GBPF_MAGIC: &[u8; 4] = b"GBPF";
 pub const GBP_VERSION: u16 = 1;
 pub const DEFAULT_ZSTD_LEVEL: i32 = 19;
 pub const SEQ_CHUNK_SIZE: usize = 1_000_000;
-pub const RECORD_BATCH_TARGET_BYTES: usize = 1_000_000;
+pub const RECORD_BATCH_TARGET_BYTES: usize = 2 * 1024 * 1024;
+/// Fixed footer size in bytes: 8 little-endian `u64` (dict/manifest/index/qindex offset+len) + 4B magic.
+pub const FOOTER_SIZE: usize = 68;
 
 /// Stream IDs inside a `GBLK` block.
 #[repr(u8)]
@@ -21,7 +23,7 @@ pub enum StreamId {
     Headers = 1,
     /// Feature keys & counts.
     FeatKeys = 2,
-    /// Feature locations (delta-coded).
+    /// Feature locations (columnar tags/delta-starts/lengths/literals + SameAsPrev).
     Locations = 3,
     /// Qualifier keys & flags.
     QualKeys = 4,
@@ -29,26 +31,18 @@ pub enum StreamId {
     Translations = 5,
     /// Sequential IDs (`/locus_tag`, `/old_locus_tag`, `/protein_id`).
     Ids = 6,
-    /// `/product` values.
-    QualProduct = 7,
-    /// `/note` values.
-    QualNote = 8,
-    /// `/db_xref` values.
-    QualDbXref = 9,
-    /// `/inference` values.
-    QualInference = 10,
-    /// `/gene`, `/gene_synonym` values.
-    QualGene = 11,
-    /// Other qualifier values.
-    QualOther = 12,
+    /// `/db_xref` values (prefix-partitioned + trailing-integer delta + ring-16).
+    QualDbXref = 7,
+    /// Other qualifier values grouped per `qual_key_id` with NUL delimiter + ring-16.
+    QualValues = 8,
     /// Wrapping layout overrides.
-    Layouts = 13,
-    /// Packed 2-bit DNA or raw protein residues.
-    SeqPacked = 14,
+    Layouts = 9,
+    /// Packed 2-bit DNA or raw byte-aligned / protein residues.
+    SeqPacked = 10,
     /// Sparse non-ACGT IUPAC runs, case flips, and seq header/fallback metadata.
-    SeqSide = 15,
+    SeqSide = 11,
     /// Verbatim fallback bytes for any section that failed lossless round-trip.
-    Fallback = 16,
+    Fallback = 12,
 }
 
 impl StreamId {
@@ -60,16 +54,12 @@ impl StreamId {
             4 => Some(Self::QualKeys),
             5 => Some(Self::Translations),
             6 => Some(Self::Ids),
-            7 => Some(Self::QualProduct),
-            8 => Some(Self::QualNote),
-            9 => Some(Self::QualDbXref),
-            10 => Some(Self::QualInference),
-            11 => Some(Self::QualGene),
-            12 => Some(Self::QualOther),
-            13 => Some(Self::Layouts),
-            14 => Some(Self::SeqPacked),
-            15 => Some(Self::SeqSide),
-            16 => Some(Self::Fallback),
+            7 => Some(Self::QualDbXref),
+            8 => Some(Self::QualValues),
+            9 => Some(Self::Layouts),
+            10 => Some(Self::SeqPacked),
+            11 => Some(Self::SeqSide),
+            12 => Some(Self::Fallback),
             _ => None,
         }
     }
@@ -82,12 +72,8 @@ impl StreamId {
             Self::QualKeys => "qual_keys",
             Self::Translations => "translations",
             Self::Ids => "ids",
-            Self::QualProduct => "q_product",
-            Self::QualNote => "q_note",
             Self::QualDbXref => "q_db_xref",
-            Self::QualInference => "q_inference",
-            Self::QualGene => "q_gene",
-            Self::QualOther => "q_other",
+            Self::QualValues => "q_values",
             Self::Layouts => "layouts",
             Self::SeqPacked => "seq_packed",
             Self::SeqSide => "seq_side",
@@ -108,4 +94,16 @@ pub enum BlockKind {
 pub enum StreamCodec {
     Raw = 0,
     Zstd = 1,
+}
+
+/// Execute `f` inside a scoped Rayon thread pool when `threads > 0`,
+/// or on the default global pool when `threads == 0`.
+pub(crate) fn run_with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    if threads == 0 {
+        return f();
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool.install(f),
+        Err(_) => f(),
+    }
 }

@@ -10,8 +10,6 @@ from gbars._gbars import (
     Record,
     __version__,
     _Archive,
-    _zstd_compress,
-    _zstd_decompress,
     compress_archive,
     decompress_archive,
     validate_file,
@@ -71,12 +69,17 @@ class Archive:
     def info(self) -> dict[str, Any]:
         return self._inner.info()
 
+    def verify(self, *, threads: int = 0) -> None:
+        self._inner.verify(threads=threads)
+
 
 def compress(
     src: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
     dst: str | os.PathLike[str],
     *,
     level: int = 19,
+    threads: int = 0,
+    index_mode: str = "compact",
     index_qualifiers: Sequence[str] | None = None,
 ) -> None:
     """Compress one or more GenBank/EMBL files into a `.gbp` archive."""
@@ -85,15 +88,24 @@ def compress(
     else:
         inputs = [os.fspath(p) for p in src]
     idx_q = list(index_qualifiers) if index_qualifiers is not None else None
-    compress_archive(inputs, os.fspath(dst), level=level, index_qualifiers=idx_q)
+    compress_archive(
+        inputs,
+        os.fspath(dst),
+        level=level,
+        threads=threads,
+        index_mode=index_mode,
+        index_qualifiers=idx_q,
+    )
 
 
 def decompress(
     src: str | os.PathLike[str],
     dst: str | os.PathLike[str],
+    *,
+    threads: int = 0,
 ) -> None:
     """Decompress a `.gbp` archive to a file or directory."""
-    decompress_archive(os.fspath(src), os.fspath(dst))
+    decompress_archive(os.fspath(src), os.fspath(dst), threads=threads)
 
 
 def open(path: str | os.PathLike[str]) -> Archive:
@@ -112,8 +124,6 @@ __all__ = [
     "Feature",
     "Record",
     "__version__",
-    "_zstd_compress",
-    "_zstd_decompress",
     "compress",
     "decompress",
     "open",

@@ -1,7 +1,7 @@
-use gbars_core::codec::translate::{extract_spliced_dna, translate_feature};
 use gbars_core::container::DEFAULT_ZSTD_LEVEL;
+use gbars_core::container::index::IndexMode;
 use gbars_core::container::reader::Archive;
-use gbars_core::container::writer::{CompressOptions, compress_files};
+use gbars_core::container::writer::{CompressOptions, compress_files, write_file_atomic};
 use gbars_core::error::GbarsError;
 use gbars_core::format::convert::convert_record;
 use gbars_core::format::location::Strand;
@@ -116,10 +116,17 @@ impl PyFeature {
     #[pyo3(signature = (record=None))]
     fn extract(&self, record: Option<&PyRecord>) -> PyResult<String> {
         if let Some(rec) = record {
-            return extract_from_record(&self.inner, &rec.inner);
+            let dna = rec
+                .inner
+                .extract_feature_dna(&self.inner)
+                .map_err(to_py_err)?;
+            return Ok(String::from_utf8_lossy(&dna).into_owned());
         }
         match &self.source {
-            Some(FeatureSource::Record(rec)) => extract_from_record(&self.inner, rec),
+            Some(FeatureSource::Record(rec)) => {
+                let dna = rec.extract_feature_dna(&self.inner).map_err(to_py_err)?;
+                Ok(String::from_utf8_lossy(&dna).into_owned())
+            }
             Some(FeatureSource::Archive(arch, rid)) => {
                 let dna = arch
                     .extract_feature_dna(*rid, &self.inner)
@@ -135,10 +142,10 @@ impl PyFeature {
     #[pyo3(signature = (record=None))]
     fn translate(&self, record: Option<&PyRecord>) -> PyResult<Option<String>> {
         if let Some(rec) = record {
-            return Ok(translate_from_record(&self.inner, &rec.inner));
+            return Ok(rec.inner.translate_feature(&self.inner));
         }
         match &self.source {
-            Some(FeatureSource::Record(rec)) => Ok(translate_from_record(&self.inner, rec)),
+            Some(FeatureSource::Record(rec)) => Ok(rec.translate_feature(&self.inner)),
             Some(FeatureSource::Archive(arch, rid)) => arch
                 .translate_feature_in_archive(*rid, &self.inner)
                 .map_err(to_py_err),
@@ -155,48 +162,6 @@ impl PyFeature {
             self.inner.location.to_string()
         )
     }
-}
-
-fn extract_from_record(feat: &Feature, rec: &Record) -> PyResult<String> {
-    let seq = rec
-        .sequence
-        .as_ref()
-        .ok_or_else(|| PyValueError::new_err("record has no sequence"))?;
-    let gs = |s: u64, e: u64| -> Option<Vec<u8>> {
-        let si = s as usize;
-        let ei = e as usize;
-        if si == 0 || ei < si || ei > seq.residues.len() {
-            None
-        } else {
-            Some(seq.residues[si - 1..ei].to_vec())
-        }
-    };
-    let dna = extract_spliced_dna(feat, &gs)
-        .ok_or_else(|| PyValueError::new_err("cannot extract spliced DNA for feature"))?;
-    Ok(String::from_utf8_lossy(&dna).into_owned())
-}
-
-fn translate_from_record(feat: &Feature, rec: &Record) -> Option<String> {
-    if let Some(tr) = feat
-        .qualifiers
-        .iter()
-        .find(|q| q.name == "translation")
-        .and_then(|q| q.value.as_ref())
-        .filter(|v| !v.is_empty())
-    {
-        return Some(tr.clone());
-    }
-    let seq = rec.sequence.as_ref()?;
-    let gs = |s: u64, e: u64| -> Option<Vec<u8>> {
-        let si = s as usize;
-        let ei = e as usize;
-        if si == 0 || ei < si || ei > seq.residues.len() {
-            None
-        } else {
-            Some(seq.residues[si - 1..ei].to_vec())
-        }
-    };
-    translate_feature(feat, &gs)
 }
 
 #[pyclass(name = "Record")]
@@ -233,12 +198,7 @@ impl PyRecord {
 
     #[getter]
     fn topology(&self) -> String {
-        self.inner
-            .header
-            .locus()
-            .map(|l| l.topology)
-            .or_else(|| self.inner.header.embl_id().map(|id| id.topology))
-            .unwrap_or_else(|| "linear".into())
+        self.inner.header.topology()
     }
 
     #[getter]
@@ -493,25 +453,44 @@ impl PyArchive {
         d.set_item("file_count", arch.manifest.files.len())?;
         d.set_item("record_count", arch.record_count())?;
         d.set_item("block_count", arch.index.blocks.len())?;
+        d.set_item("index_mode", arch.index.index_mode.as_str())?;
         d.set_item("indexed_qualifiers", arch.index.indexed_qualifiers.clone())?;
         let fb = PyDict::new(py);
-        fb.set_item("header", arch.manifest.fallbacks.header_fallbacks)?;
         fb.set_item("features", arch.manifest.fallbacks.feature_fallbacks)?;
         fb.set_item("sequence", arch.manifest.fallbacks.sequence_fallbacks)?;
         d.set_item("fallbacks", fb)?;
         Ok(d)
     }
+
+    #[pyo3(signature = (threads=0))]
+    fn verify(&self, py: Python<'_>, threads: usize) -> PyResult<()> {
+        let arch = self.get_archive()?;
+        py.detach(move || arch.verify(threads)).map_err(to_py_err)
+    }
+}
+
+fn parse_index_mode(mode: &str) -> PyResult<IndexMode> {
+    match mode {
+        "compact" => Ok(IndexMode::Compact),
+        "none" => Ok(IndexMode::None),
+        other => Err(PyValueError::new_err(format!(
+            "invalid index_mode '{other}', expected 'compact' or 'none'"
+        ))),
+    }
 }
 
 #[pyfunction]
-#[pyo3(signature = (inputs, dst, level=DEFAULT_ZSTD_LEVEL, index_qualifiers=None))]
+#[pyo3(signature = (inputs, dst, level=DEFAULT_ZSTD_LEVEL, threads=0, index_mode="compact", index_qualifiers=None))]
 fn compress_archive(
     py: Python<'_>,
     inputs: Vec<String>,
     dst: String,
     level: i32,
+    threads: usize,
+    index_mode: &str,
     index_qualifiers: Option<Vec<String>>,
 ) -> PyResult<()> {
+    let mode = parse_index_mode(index_mode)?;
     py.detach(move || {
         let mut pairs = Vec::with_capacity(inputs.len());
         for p in &inputs {
@@ -524,39 +503,23 @@ fn compress_archive(
         }
         let opts = CompressOptions {
             level,
+            threads,
+            index_mode: mode,
             index_qualifiers: index_qualifiers.unwrap_or_default(),
         };
         let (bytes, _) = compress_files(&pairs, &opts).map_err(to_py_err)?;
-        fs::write(&dst, &bytes)?;
+        write_file_atomic(Path::new(&dst), &bytes)?;
         Ok(())
     })
 }
 
 #[pyfunction]
-fn decompress_archive(py: Python<'_>, src: String, dst: String) -> PyResult<()> {
+#[pyo3(signature = (src, dst, threads=0))]
+fn decompress_archive(py: Python<'_>, src: String, dst: String, threads: usize) -> PyResult<()> {
     py.detach(move || {
         let arch = Archive::open(&src).map_err(to_py_err)?;
-        let nfiles = arch.manifest.files.len();
-        if nfiles == 1 && !Path::new(&dst).is_dir() {
-            let data = arch.decompress_file(0).map_err(to_py_err)?;
-            if let Some(parent) = Path::new(&dst).parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dst, &data)?;
-        } else {
-            let out_dir = PathBuf::from(&dst);
-            fs::create_dir_all(&out_dir)?;
-            for (fid, f) in arch.manifest.files.iter().enumerate() {
-                let data = arch.decompress_file(fid).map_err(to_py_err)?;
-                let safe_name = Path::new(&f.filename)
-                    .file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("record.gbk"));
-                fs::write(out_dir.join(safe_name), &data)?;
-            }
-        }
-        Ok(())
+        arch.extract_to_path(&PathBuf::from(&dst), threads)
+            .map_err(to_py_err)
     })
 }
 

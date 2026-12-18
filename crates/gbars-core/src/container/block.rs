@@ -11,8 +11,6 @@ pub struct RawBlock {
 
 #[derive(Debug, Clone)]
 pub struct CompressedBlock {
-    pub kind: BlockKind,
-    pub raw_xxh3_64: u64,
     pub encoded_bytes: Vec<u8>,
     pub stream_sizes: Vec<(StreamId, usize, usize)>, // (id, raw_len, comp_len)
 }
@@ -57,8 +55,6 @@ pub fn compress_block(block: &RawBlock, level: i32) -> Result<CompressedBlock> {
     }
 
     Ok(CompressedBlock {
-        kind: block.kind,
-        raw_xxh3_64,
         encoded_bytes: out,
         stream_sizes,
     })

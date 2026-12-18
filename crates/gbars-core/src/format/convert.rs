@@ -1,4 +1,4 @@
-use crate::format::embl::count_bases;
+use crate::format::embl::format_sq_header;
 use crate::format::header::{Header, HeaderField};
 use crate::format::wrap::{WrappedSegments, wrap_location, wrap_text};
 use crate::format::{Feature, Record, Sequence};
@@ -255,22 +255,10 @@ fn gb_to_embl(rec: &Record) -> (Record, Vec<String>) {
         }
     }
 
-    let sequence = rec.sequence.as_ref().map(|seq| {
-        let (a, c, g, t, o) = count_bases(&seq.residues);
-        let sq = format!(
-            "SQ   Sequence {} BP; {} A; {} C; {} G; {} T; {} other;",
-            seq.residues.len(),
-            a,
-            c,
-            g,
-            t,
-            o
-        );
-        Sequence {
-            header_line: sq.into_bytes(),
-            residues: seq.residues.clone(),
-            body_fallback: None,
-        }
+    let sequence = rec.sequence.as_ref().map(|seq| Sequence {
+        header_line: format_sq_header(&seq.residues).into_bytes(),
+        residues: seq.residues.clone(),
+        body_fallback: None,
     });
 
     (
@@ -546,7 +534,6 @@ fn rewrap_features(features: &[Feature], max_w: usize) -> Vec<Feature> {
                     join_with_space: false,
                 },
                 qualifiers: quals,
-                raw_fallback: None,
             }
         })
         .collect()
@@ -608,12 +595,7 @@ fn gb_wrapped(kw: &str, val: &str) -> HeaderField {
 
 fn format_authors_gb_to_embl(ra: &str) -> String {
     let s = ra.replace(" and ", ", ");
-    let parts: Vec<String> = s
-        .split(',')
-        .collect::<Vec<_>>()
-        .chunks(1)
-        .map(|c| c[0].trim().to_string())
-        .collect();
+    let parts: Vec<String> = s.split(',').map(|p| p.trim().to_string()).collect();
     // Convert `Last,F.M.` -> `Last F.M.` where possible
     let mut out = Vec::new();
     let mut i = 0;
