@@ -3,6 +3,7 @@ use thiserror::Error;
 pub type Result<T> = std::result::Result<T, GbarsError>;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum GbarsError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -24,4 +25,7 @@ pub enum GbarsError {
 
     #[error("record not found: {0}")]
     NotFound(String),
+
+    #[error("unsupported archive feature (flags=0x{flags:08x}): {detail}")]
+    UnsupportedFeature { flags: u32, detail: String },
 }

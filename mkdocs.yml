@@ -1,5 +1,5 @@
 site_name: gbars
-site_description: Lossless GenBank and EMBL archive compressor with random-access slicing and Python bindings
+site_description: Lossless GenBank, EMBL, and UniProt archive compressor with fast region slicing, validation, and Python bindings
 site_url: https://andreassag.github.io/gbars/
 repo_url: https://github.com/andreassag/gbars
 repo_name: andreassag/gbars
@@ -61,12 +61,16 @@ markdown_extensions:
 
 nav:
   - Home: index.md
-  - Quickstart: quickstart.md
-  - CLI Reference: cli.md
-  - Python API: python-api.md
-  - INSDC Compatibility: insdc-compatibility.md
-  - Binary Format (.gbp): format.md
-  - Benchmarks: benchmarks.md
-  - Contributing: contributing.md
-  - Changelog: changelog.md
-  - Rust API (rustdoc): https://andreassag.github.io/gbars/rust/gbars_core/index.html
+  - Guide:
+      - Quickstart: quickstart.md
+      - CLI Reference: cli.md
+      - Python API: python-api.md
+      - Workflows & Integrations: integrations.md
+  - Reference:
+      - INSDC Compatibility: insdc-compatibility.md
+      - File Format (.gbp): format.md
+      - Benchmarks: benchmarks.md
+      - Rust API: https://andreassag.github.io/gbars/rust/gbars_core/index.html
+  - Project:
+      - Contributing: contributing.md
+      - Changelog: changelog.md

@@ -1,10 +1,12 @@
 pub mod convert;
 pub mod embl;
+pub mod export;
 pub mod genbank;
 pub mod header;
 pub mod location;
 pub mod qualifier;
 pub mod slice;
+pub mod uniprot;
 pub mod validate;
 pub mod wrap;
 
@@ -57,6 +59,7 @@ impl Record {
         match format {
             FlatFileFormat::GenBank => genbank::parse_record(raw),
             FlatFileFormat::Embl => embl::parse_record(raw),
+            FlatFileFormat::UniProt => uniprot::parse_record(raw),
         }
     }
 
@@ -64,6 +67,7 @@ impl Record {
         match self.format {
             FlatFileFormat::GenBank => genbank::write_original(self, out),
             FlatFileFormat::Embl => embl::write_original(self, out),
+            FlatFileFormat::UniProt => uniprot::write_original(self, out),
         }
     }
 
@@ -71,6 +75,7 @@ impl Record {
         match target_format {
             FlatFileFormat::GenBank => genbank::write_canonical(self, out),
             FlatFileFormat::Embl => embl::write_canonical(self, out),
+            FlatFileFormat::UniProt => uniprot::write_canonical(self, out),
         }
     }
 
@@ -83,6 +88,9 @@ impl Record {
         }
         if let Some(id) = self.header.embl_id() {
             return id.length;
+        }
+        if let Some(uid) = self.header.uniprot_id() {
+            return uid.length;
         }
         0
     }

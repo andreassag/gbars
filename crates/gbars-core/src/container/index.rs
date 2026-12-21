@@ -16,6 +16,7 @@ pub const DEFAULT_INDEXED_QUALIFIERS: &[&str] = &[
 
 /// Controls whether a lazy compact query index is written into the archive footer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum IndexMode {
     /// Store compact 64-bit hash postings + trigram Bloom filters on multi-record/multi-block archives;
     /// omit query postings on single-block, single-record archives where direct scan is already sub-millisecond.

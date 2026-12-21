@@ -6,13 +6,16 @@ use crate::codec::translate::{
     apply_translation_substitutions, extract_spliced_dna, translate_feature,
 };
 use crate::codec::varint::{read_bytes, read_uvarint};
-use crate::container::block::decompress_block;
+use crate::container::block::decompress_block_with_dict;
 use crate::container::dict::GlobalDict;
 use crate::container::index::{ArchiveIndex, QueryIndex, bloom_may_contain, hash_qual_pair};
 use crate::container::manifest::ArchiveManifest;
+use crate::container::spatial::SpatialIndex;
+use crate::container::storage::{LocalFileReader, MemoryReader, RandomAccessReader};
 use crate::container::writer::deserialize_header_paragraph;
 use crate::container::{
-    FOOTER_SIZE, GBP_MAGIC, GBP_VERSION, GBPF_MAGIC, StreamId, run_with_threads,
+    GBP_MAGIC, GBP_VERSION, GBPF_MAGIC, HEADER_SIZE, SectionDirectory, SectionEntry, StreamCodec,
+    StreamId, TRAILER_SIZE, incompat_flags as inc_flags, run_with_threads, section_id,
 };
 use crate::error::{GbarsError, Result};
 use crate::format::embl::format_sq_header;
@@ -21,15 +24,15 @@ use crate::format::header::Header;
 use crate::format::slice::{slice_record, slice_record_with_residues};
 use crate::format::{Feature, Record, Sequence, slice_residues_borrowed};
 use crate::io::{FlatFileFormat, write_restored_bytes};
-use crate::query::{QueryFilter, QueryHit, feature_matches};
+use crate::query::{QueryFilter, QueryHit, feature_matches_with_regexes, record_header_matches};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const QUERY_STREAMS: &[StreamId] = &[
     StreamId::Headers,
@@ -44,72 +47,87 @@ const QUERY_STREAMS: &[StreamId] = &[
 ];
 
 pub struct Archive {
-    data: ArchiveSource,
+    reader: Arc<dyn RandomAccessReader>,
     pub dict: GlobalDict,
     pub manifest: ArchiveManifest,
     pub index: ArchiveIndex,
     pub archive_size: u64,
-    qindex_loc: (u64, u64),
+    pub compat_flags: u32,
+    pub incompat_flags: u32,
+    directory: SectionDirectory,
+    zstd_dict: Option<Vec<u8>>,
     query_index: OnceLock<QueryIndex>,
+    spatial_index: OnceLock<SpatialIndex>,
 }
 
-enum ArchiveSource {
-    Memory(Vec<u8>),
-    File(std::sync::Mutex<File>),
-}
+const TAIL_PREFETCH_BYTES: u64 = 65_536;
 
-impl ArchiveSource {
-    fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        match self {
-            ArchiveSource::Memory(buf) => {
-                let start = offset as usize;
-                let end = start
-                    .checked_add(len as usize)
-                    .ok_or_else(|| GbarsError::InvalidArchive("archive offset overflow".into()))?;
-                if end > buf.len() {
-                    return Err(GbarsError::InvalidArchive(
-                        "archive read out of bounds".into(),
-                    ));
-                }
-                Ok(buf[start..end].to_vec())
-            }
-            ArchiveSource::File(mtx) => {
-                let mut f = mtx
-                    .lock()
-                    .map_err(|_| GbarsError::InvalidArchive("file lock poisoned".into()))?;
-                f.seek(SeekFrom::Start(offset))?;
-                let mut buf = vec![0u8; len as usize];
-                f.read_exact(&mut buf)?;
-                Ok(buf)
-            }
+fn decode_section_payload(entry: &SectionEntry, raw_bytes: &[u8]) -> Result<Vec<u8>> {
+    let decoded = match entry.codec {
+        StreamCodec::Raw => raw_bytes.to_vec(),
+        StreamCodec::Zstd => zstd::stream::decode_all(raw_bytes).map_err(|e| {
+            GbarsError::InvalidArchive(format!("section 0x{:04x} zstd: {e}", entry.id))
+        })?,
+        StreamCodec::ZstdDict => {
+            return Err(GbarsError::UnsupportedFeature {
+                flags: inc_flags::ZSTD_DICT_STREAMS,
+                detail: "ZSTD_DICT_STREAMS section codec not supported in this reader".into(),
+            });
         }
+    };
+    if decoded.len() as u64 != entry.raw_len
+        || xxhash_rust::xxh3::xxh3_64(&decoded) != entry.raw_xxh3_64
+    {
+        return Err(GbarsError::InvalidArchive(format!(
+            "section 0x{:04x} checksum or length mismatch",
+            entry.id
+        )));
     }
-}
-
-fn zstd_decode_section(bytes: &[u8], label: &str) -> Result<Vec<u8>> {
-    zstd::stream::decode_all(bytes)
-        .map_err(|e| GbarsError::InvalidArchive(format!("{label} zstd: {e}")))
+    Ok(decoded)
 }
 
 impl Archive {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let f = File::open(path)?;
-        let archive_size = f.metadata()?.len();
-        Self::from_source(ArchiveSource::File(std::sync::Mutex::new(f)), archive_size)
+        let reader = Arc::new(LocalFileReader::open(path)?);
+        Self::from_reader(reader)
+    }
+
+    #[cfg(feature = "mmap")]
+    pub fn open_mmap<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let reader = Arc::new(crate::container::storage::MmapReader::open(path)?);
+        Self::from_reader(reader)
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let len = bytes.len() as u64;
-        Self::from_source(ArchiveSource::Memory(bytes), len)
+        Self::from_reader(Arc::new(MemoryReader::new(bytes)))
     }
 
-    fn from_source(source: ArchiveSource, archive_size: u64) -> Result<Self> {
-        if archive_size < (8 + FOOTER_SIZE) as u64 {
+    pub fn from_reader(reader: Arc<dyn RandomAccessReader>) -> Result<Self> {
+        let archive_size = reader.len();
+        if archive_size < (HEADER_SIZE + TRAILER_SIZE) as u64 {
             return Err(GbarsError::InvalidArchive(
                 "file too small to be a .gbp archive".into(),
             ));
         }
-        let header = source.read_range(0, 8)?;
+
+        let (header, tail_start, tail_buf) = if archive_size <= TAIL_PREFETCH_BYTES {
+            let all = reader.read_range(0, archive_size)?;
+            let hdr = all[..HEADER_SIZE].to_vec();
+            (hdr, 0u64, all)
+        } else {
+            let tstart = archive_size - TAIL_PREFETCH_BYTES;
+            let mut parts =
+                reader.read_ranges(&[(0, HEADER_SIZE as u64), (tstart, TAIL_PREFETCH_BYTES)])?;
+            if parts.len() != 2 {
+                return Err(GbarsError::InvalidArchive(
+                    "storage backend returned unexpected range count".into(),
+                ));
+            }
+            let tail = parts.pop().unwrap();
+            let hdr = parts.pop().unwrap();
+            (hdr, tstart, tail)
+        };
+
         if &header[0..4] != GBP_MAGIC {
             return Err(GbarsError::InvalidArchive("invalid GBP1 magic".into()));
         }
@@ -119,58 +137,139 @@ impl Archive {
                 "unsupported archive version {version}"
             )));
         }
+        let hdr_compat = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let hdr_incompat = u32::from_le_bytes(header[12..16].try_into().unwrap());
 
-        let footer = source.read_range(archive_size - FOOTER_SIZE as u64, FOOTER_SIZE as u64)?;
-        if &footer[64..68] != GBPF_MAGIC {
+        let trailer = &tail_buf[tail_buf.len() - TRAILER_SIZE..];
+        if &trailer[28..32] != GBPF_MAGIC {
             return Err(GbarsError::InvalidArchive(
-                "invalid GBPF footer magic".into(),
+                "invalid GBPF trailer magic".into(),
             ));
         }
-        let dict_offset = u64::from_le_bytes(footer[0..8].try_into().unwrap());
-        let dict_len = u64::from_le_bytes(footer[8..16].try_into().unwrap());
-        let manifest_offset = u64::from_le_bytes(footer[16..24].try_into().unwrap());
-        let manifest_len = u64::from_le_bytes(footer[24..32].try_into().unwrap());
-        let index_offset = u64::from_le_bytes(footer[32..40].try_into().unwrap());
-        let index_len = u64::from_le_bytes(footer[40..48].try_into().unwrap());
-        let qindex_offset = u64::from_le_bytes(footer[48..56].try_into().unwrap());
-        let qindex_len = u64::from_le_bytes(footer[56..64].try_into().unwrap());
+        let dir_offset = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
+        let dir_len = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
+        let dir_xxh3 = u64::from_le_bytes(trailer[16..24].try_into().unwrap());
 
-        let dict_raw = zstd_decode_section(&source.read_range(dict_offset, dict_len)?, "dict")?;
-        let dict = GlobalDict::deserialize(&dict_raw)?;
+        let read_slice = |offset: u64, len: u64| -> Result<Vec<u8>> {
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| GbarsError::InvalidArchive("section offset overflow".into()))?;
+            if offset >= tail_start && end <= archive_size {
+                let s = (offset - tail_start) as usize;
+                let e = (end - tail_start) as usize;
+                Ok(tail_buf[s..e].to_vec())
+            } else {
+                reader.read_range(offset, len)
+            }
+        };
 
-        let manifest_raw = zstd_decode_section(
-            &source.read_range(manifest_offset, manifest_len)?,
+        let dir_raw = read_slice(dir_offset, dir_len)?;
+        if xxhash_rust::xxh3::xxh3_64(&dir_raw) != dir_xxh3 {
+            return Err(GbarsError::InvalidArchive(
+                "section directory checksum mismatch".into(),
+            ));
+        }
+        let directory = SectionDirectory::deserialize(&dir_raw)?;
+        let compat_flags = hdr_compat | directory.compat_flags;
+        let incompat_flags = hdr_incompat | directory.incompat_flags;
+
+        let unknown_incompat = incompat_flags & !inc_flags::SUPPORTED_MASK;
+        if unknown_incompat != 0 {
+            return Err(GbarsError::UnsupportedFeature {
+                flags: unknown_incompat,
+                detail: inc_flags::describe_unknown(unknown_incompat),
+            });
+        }
+
+        let read_required_section = |id: u16, label: &str| -> Result<Vec<u8>> {
+            let entry = directory
+                .find(id)
+                .ok_or_else(|| GbarsError::InvalidArchive(format!("missing {label} section")))?;
+            let raw = read_slice(entry.offset, entry.comp_len)?;
+            decode_section_payload(entry, &raw)
+        };
+
+        let dict =
+            GlobalDict::deserialize(&read_required_section(section_id::GLOBAL_DICT, "dict")?)?;
+        let manifest = ArchiveManifest::deserialize(&read_required_section(
+            section_id::MANIFEST,
             "manifest",
-        )?;
-        let manifest = ArchiveManifest::deserialize(&manifest_raw)?;
+        )?)?;
+        let index = ArchiveIndex::deserialize(&read_required_section(
+            section_id::STRUCTURAL_INDEX,
+            "index",
+        )?)?;
 
-        let index_raw = zstd_decode_section(&source.read_range(index_offset, index_len)?, "index")?;
-        let index = ArchiveIndex::deserialize(&index_raw)?;
+        let zstd_dict = if let Some(entry) = directory.find(section_id::ZSTD_DICT) {
+            let raw = read_slice(entry.offset, entry.comp_len)?;
+            Some(decode_section_payload(entry, &raw)?)
+        } else {
+            None
+        };
 
         Ok(Self {
-            data: source,
+            reader,
             dict,
             manifest,
             index,
             archive_size,
-            qindex_loc: (qindex_offset, qindex_len),
+            compat_flags,
+            incompat_flags,
+            directory,
+            zstd_dict,
             query_index: OnceLock::new(),
+            spatial_index: OnceLock::new(),
         })
+    }
+
+    pub fn extension_sections(&self) -> Vec<&SectionEntry> {
+        self.directory
+            .entries
+            .iter()
+            .filter(|e| e.id >= section_id::EXTENSION_START)
+            .collect()
+    }
+
+    pub(crate) fn zstd_dict_bytes(&self) -> Option<&[u8]> {
+        self.zstd_dict.as_deref()
+    }
+
+    pub fn read_extension_section(&self, id: u16) -> Result<Option<Vec<u8>>> {
+        let Some(entry) = self.directory.find(id) else {
+            return Ok(None);
+        };
+        let raw = self.reader.read_range(entry.offset, entry.comp_len)?;
+        decode_section_payload(entry, &raw).map(Some)
     }
 
     fn load_query_index(&self) -> Result<&QueryIndex> {
         if let Some(q) = self.query_index.get() {
             return Ok(q);
         }
-        let (off, len) = self.qindex_loc;
-        let qi = if len == 0 {
-            QueryIndex::default()
+        let qi = if let Some(entry) = self.directory.find(section_id::QUERY_INDEX) {
+            let raw = self.reader.read_range(entry.offset, entry.comp_len)?;
+            let decoded = decode_section_payload(entry, &raw)?;
+            QueryIndex::deserialize(&decoded)?
         } else {
-            let raw = zstd_decode_section(&self.data.read_range(off, len)?, "qindex")?;
-            QueryIndex::deserialize(&raw)?
+            QueryIndex::default()
         };
         let _ = self.query_index.set(qi);
         Ok(self.query_index.get().unwrap())
+    }
+
+    fn load_spatial_index(&self) -> Result<&SpatialIndex> {
+        if let Some(s) = self.spatial_index.get() {
+            return Ok(s);
+        }
+        let si = if let Some(entry) = self.directory.find(section_id::SPATIAL_INDEX) {
+            let raw = self.reader.read_range(entry.offset, entry.comp_len)?;
+            let decoded = decode_section_payload(entry, &raw)?;
+            SpatialIndex::deserialize(&decoded)?
+        } else {
+            SpatialIndex::default()
+        };
+        let _ = self.spatial_index.set(si);
+        Ok(self.spatial_index.get().unwrap())
     }
 
     pub fn record_count(&self) -> usize {
@@ -186,7 +285,7 @@ impl Archive {
         let mut recs =
             self.decode_record_batch_inner(entry.record_block_id, Some(record_id), None, false)?;
         recs.pop()
-            .map(|(r, _)| r)
+            .map(|(r, _, _)| r)
             .ok_or_else(|| GbarsError::NotFound(format!("record {record_id} in block")))
     }
 
@@ -196,7 +295,7 @@ impl Archive {
         only_record_id: Option<u32>,
     ) -> Result<Vec<Record>> {
         let items = self.decode_record_batch_inner(block_id, only_record_id, None, false)?;
-        Ok(items.into_iter().map(|(r, _)| r).collect())
+        Ok(items.into_iter().map(|(r, _, _)| r).collect())
     }
 
     /// Fetch a full record or a 1-based inclusive `[start, end]` slice by accession/version/locus.
@@ -247,7 +346,7 @@ impl Archive {
                     Some((st, en)),
                     false,
                 )?;
-                let (rec, _) = recs
+                let (rec, _, _) = recs
                     .pop()
                     .ok_or_else(|| GbarsError::NotFound(format!("record {record_id}")))?;
                 if entry.seq_chunks.is_empty() {
@@ -288,7 +387,13 @@ impl Archive {
             None
         };
 
+        let compiled_regexes = filter.compile_regexes()?;
         let qindex = self.load_query_index()?;
+        let sindex = if filter.region.is_some() {
+            Some(self.load_spatial_index()?)
+        } else {
+            None
+        };
 
         // Narrow candidate record IDs via compact 64-bit hash postings when available
         let mut candidate_rids: Option<BTreeSet<u32>> = None;
@@ -404,14 +509,27 @@ impl Archive {
                 .iter()
                 .position(|r| r.record_block_id == bid)
                 .unwrap_or(0) as u32;
-            for (local_idx, (rec, pending_tr)) in decoded.into_iter().enumerate() {
+            for (local_idx, (rec, pending_tr, _)) in decoded.into_iter().enumerate() {
                 let rid = first_rid + local_idx as u32;
                 if !wanted.contains(&rid) {
                     continue;
                 }
                 let entry = &self.index.records[rid as usize];
+                if let (Some((rs, re)), Some(si)) = (filter.region, sindex)
+                    && !si.record_may_overlap(rid, rs, re, entry.is_circular)
+                {
+                    continue;
+                }
+                if !record_header_matches(&rec, filter) {
+                    continue;
+                }
                 for (fidx, feat) in rec.features.iter().enumerate() {
-                    if feature_matches(feat, filter) {
+                    if feature_matches_with_regexes(
+                        feat,
+                        filter,
+                        &compiled_regexes,
+                        entry.is_circular,
+                    ) {
                         let feat_pending: Vec<(usize, PendingTranslation)> = pending_tr
                             .iter()
                             .filter(|(pf, _, _)| *pf == fidx)
@@ -553,7 +671,7 @@ impl Archive {
         only_record_id: Option<u32>,
         window_filter: Option<(u64, u64)>,
         metadata_only: bool,
-    ) -> Result<Vec<(Record, PendingTranslationList)>> {
+    ) -> Result<Vec<(Record, PendingTranslationList, bool)>> {
         let (items, _) = self.decode_record_batch_with_cache(
             block_id,
             only_record_id,
@@ -570,19 +688,27 @@ impl Archive {
         only_record_id: Option<u32>,
         window_filter: Option<(u64, u64)>,
         metadata_only: bool,
-    ) -> Result<(Vec<(Record, PendingTranslationList)>, HashMap<u32, Vec<u8>>)> {
+    ) -> Result<(
+        Vec<(Record, PendingTranslationList, bool)>,
+        HashMap<u32, Vec<u8>>,
+    )> {
         let bloc = self
             .index
             .blocks
             .get(block_id as usize)
             .ok_or_else(|| GbarsError::InvalidArchive(format!("missing block {block_id}")))?;
-        let block_bytes = self.data.read_range(bloc.offset, bloc.len)?;
+        let block_bytes = self.reader.read_range(bloc.offset, bloc.len)?;
         let filter = if metadata_only {
             Some(QUERY_STREAMS)
         } else {
             None
         };
-        let (_kind, streams_map) = decompress_block(&block_bytes, block_id as usize, filter)?;
+        let (_kind, streams_map) = decompress_block_with_dict(
+            &block_bytes,
+            block_id as usize,
+            filter,
+            self.zstd_dict.as_deref(),
+        )?;
         self.decode_record_batch_from_streams(
             block_id,
             streams_map,
@@ -602,7 +728,10 @@ impl Archive {
         window_filter: Option<(u64, u64)>,
         metadata_only: bool,
         threads: usize,
-    ) -> Result<(Vec<(Record, PendingTranslationList)>, HashMap<u32, Vec<u8>>)> {
+    ) -> Result<(
+        Vec<(Record, PendingTranslationList, bool)>,
+        HashMap<u32, Vec<u8>>,
+    )> {
         let hdr_bytes = streams_map.remove(&StreamId::Headers).unwrap_or_default();
         let mut hpos = 0usize;
         let rec_count = read_uvarint(&hdr_bytes, &mut hpos)? as usize;
@@ -652,6 +781,7 @@ impl Archive {
             let format = match hdr_bytes[hpos] {
                 0 => FlatFileFormat::GenBank,
                 1 => FlatFileFormat::Embl,
+                2 => FlatFileFormat::UniProt,
                 other => {
                     return Err(GbarsError::InvalidArchive(format!(
                         "invalid record format {other}"
@@ -701,6 +831,7 @@ impl Archive {
             let has_sequence = (sec_flags & 2) != 0;
             let seq_is_external = (sec_flags & 4) != 0;
             let seq_is_fallback = (sec_flags & 8) != 0;
+            let rec_crlf = (sec_flags & 16) != 0;
 
             let seq_chunks_ref = &self.index.records[global_id as usize].seq_chunks;
 
@@ -760,7 +891,8 @@ impl Archive {
                                                     ))
                                                 },
                                             )?;
-                                        let bytes = self.data.read_range(bloc.offset, bloc.len)?;
+                                        let bytes =
+                                            self.reader.read_range(bloc.offset, bloc.len)?;
                                         Ok((chunk_bid, bytes))
                                     })
                                     .collect::<Result<Vec<_>>>()?;
@@ -769,7 +901,7 @@ impl Archive {
                                         raw_chunks
                                             .par_iter()
                                             .map(|(bid, bytes)| {
-                                                Self::decode_seq_chunk_bytes(*bid, bytes)
+                                                self.decode_seq_chunk_bytes(*bid, bytes)
                                             })
                                             .collect()
                                     });
@@ -871,15 +1003,20 @@ impl Archive {
             };
 
             if only_record_id.is_none() || only_record_id == Some(global_id) {
-                out.push((rec, pending_tr));
+                out.push((rec, pending_tr, rec_crlf));
             }
         }
 
         Ok((out, shared_chunk_cache.into_inner()))
     }
 
-    fn decode_seq_chunk_bytes(block_id: u32, block_bytes: &[u8]) -> Result<Vec<u8>> {
-        let (_kind, streams_map) = decompress_block(block_bytes, block_id as usize, None)?;
+    fn decode_seq_chunk_bytes(&self, block_id: u32, block_bytes: &[u8]) -> Result<Vec<u8>> {
+        let (_kind, streams_map) = decompress_block_with_dict(
+            block_bytes,
+            block_id as usize,
+            None,
+            self.zstd_dict.as_deref(),
+        )?;
         let empty = Vec::new();
         let packed = streams_map.get(&StreamId::SeqPacked).unwrap_or(&empty);
         let side = streams_map.get(&StreamId::SeqSide).unwrap_or(&empty);
@@ -893,8 +1030,8 @@ impl Archive {
             self.index.blocks.get(block_id as usize).ok_or_else(|| {
                 GbarsError::InvalidArchive(format!("missing chunk block {block_id}"))
             })?;
-        let block_bytes = self.data.read_range(bloc.offset, bloc.len)?;
-        Self::decode_seq_chunk_bytes(block_id, &block_bytes)
+        let block_bytes = self.reader.read_range(bloc.offset, bloc.len)?;
+        self.decode_seq_chunk_bytes(block_id, &block_bytes)
     }
 
     /// Reconstruct a file in the archive byte-for-byte into `out`, verifying every block
@@ -931,9 +1068,7 @@ impl Archive {
             out.write_all(bytes)
         };
 
-        let mut preamble_buf = Vec::new();
-        write_restored_bytes(&f.preamble, f.crlf, &mut preamble_buf)?;
-        write_chunk(&preamble_buf)?;
+        write_chunk(&f.preamble)?;
 
         let mut cur_rid = f.record_start_id;
         let mut rec_buf = Vec::new();
@@ -947,21 +1082,26 @@ impl Archive {
                     let bloc = self.index.blocks.get(bid as usize).ok_or_else(|| {
                         GbarsError::InvalidArchive(format!("missing block {bid}"))
                     })?;
-                    let b = self.data.read_range(bloc.offset, bloc.len)?;
+                    let b = self.reader.read_range(bloc.offset, bloc.len)?;
                     Ok((bid, b))
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            let decoded_wave: Vec<Result<Vec<Record>>> = if raw_blocks.len() > 1 {
+            let decoded_wave: Vec<Result<Vec<(Record, bool)>>> = if raw_blocks.len() > 1 {
                 run_with_threads(threads, || {
                     raw_blocks
                         .par_iter()
                         .map(|(bid, bytes)| {
-                            let (_kind, smap) = decompress_block(bytes, *bid as usize, None)?;
+                            let (_kind, smap) = decompress_block_with_dict(
+                                bytes,
+                                *bid as usize,
+                                None,
+                                self.zstd_dict.as_deref(),
+                            )?;
                             let (recs, _) = self.decode_record_batch_from_streams(
                                 *bid, smap, None, None, false, threads,
                             )?;
-                            Ok(recs.into_iter().map(|(r, _)| r).collect())
+                            Ok(recs.into_iter().map(|(r, _, crlf)| (r, crlf)).collect())
                         })
                         .collect()
                 })
@@ -969,29 +1109,34 @@ impl Archive {
                 raw_blocks
                     .iter()
                     .map(|(bid, bytes)| {
-                        let (_kind, smap) = decompress_block(bytes, *bid as usize, None)?;
+                        let (_kind, smap) = decompress_block_with_dict(
+                            bytes,
+                            *bid as usize,
+                            None,
+                            self.zstd_dict.as_deref(),
+                        )?;
                         let (recs, _) = self.decode_record_batch_from_streams(
                             *bid, smap, None, None, false, threads,
                         )?;
-                        Ok(recs.into_iter().map(|(r, _)| r).collect())
+                        Ok(recs.into_iter().map(|(r, _, crlf)| (r, crlf)).collect())
                     })
                     .collect()
             };
 
             for (res, &(_, skip)) in decoded_wave.into_iter().zip(wave.iter()) {
                 let recs = res?;
-                for rec in recs.into_iter().skip(skip) {
+                for (rec, rec_crlf) in recs.into_iter().skip(skip) {
                     let local_idx = (cur_rid - f.record_start_id) as usize;
                     rec_buf.clear();
                     rec.write_original(&mut rec_buf);
-                    rec_buf.extend_from_slice(&f.gap_afters[local_idx]);
-                    if f.crlf {
+                    if rec_crlf {
                         restored_buf.clear();
                         write_restored_bytes(&rec_buf, true, &mut restored_buf)?;
                         write_chunk(&restored_buf)?;
                     } else {
                         write_chunk(&rec_buf)?;
                     }
+                    write_chunk(&f.gap_afters[local_idx])?;
                     cur_rid += 1;
                     if cur_rid >= end_id {
                         break;

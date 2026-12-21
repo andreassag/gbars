@@ -1,16 +1,18 @@
 use crate::codec::dna::{encode_residues, encode_residues_with_mode, serialize_encoded_dna};
 use crate::codec::features::{FeatureBatchBuilder, FeatureBatchDecoder, encode_features};
 use crate::codec::varint::{write_bytes, write_uvarint};
-use crate::container::block::{RawBlock, compress_block};
+use crate::container::block::{RawBlock, compress_block_with_dict};
 use crate::container::dict::GlobalDict;
 use crate::container::index::{
     ArchiveIndex, BlockLocation, DEFAULT_INDEXED_QUALIFIERS, IndexMode, QueryIndex,
     RecordIndexEntry, hash_qual_pair, insert_trigrams,
 };
 use crate::container::manifest::{ArchiveManifest, FallbackCounts, FileEntry};
+use crate::container::spatial::{SPATIAL_BUCKET_SIZE, SpatialIndex};
 use crate::container::{
     BlockKind, DEFAULT_ZSTD_LEVEL, GBP_MAGIC, GBP_VERSION, GBPF_MAGIC, RECORD_BATCH_TARGET_BYTES,
-    SEQ_CHUNK_SIZE, StreamId, run_with_threads,
+    SEQ_CHUNK_SIZE, SectionDirectory, SectionEntry, StreamCodec, StreamId, compat_flags,
+    incompat_flags, run_with_threads, section_id,
 };
 use crate::error::{GbarsError, Result};
 use crate::format::Record;
@@ -18,10 +20,11 @@ use crate::format::embl::format_sq_header;
 use crate::format::genbank::write_feature_lines_raw;
 use crate::format::header::HeaderField;
 use crate::format::slice_residues_borrowed;
-use crate::io::{FlatFileFormat, extract_insdc_suffix, prepare_input, split_records};
+use crate::io::{FlatFileFormat, RecordScanner, extract_insdc_suffix};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
+use std::fs::File;
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -33,12 +36,14 @@ pub struct InputFile {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CompressOptions {
     pub level: i32,
     /// Worker thread count (`0` = auto / all available cores).
     pub threads: usize,
     pub index_mode: IndexMode,
     pub index_qualifiers: Vec<String>,
+    pub train_dict: bool,
 }
 
 impl Default for CompressOptions {
@@ -48,7 +53,639 @@ impl Default for CompressOptions {
             threads: 0,
             index_mode: IndexMode::Compact,
             index_qualifiers: Vec::new(),
+            train_dict: false,
         }
+    }
+}
+
+impl CompressOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_level(mut self, level: i32) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    pub fn with_index_mode(mut self, index_mode: IndexMode) -> Self {
+        self.index_mode = index_mode;
+        self
+    }
+
+    pub fn with_index_qualifiers(mut self, index_qualifiers: Vec<String>) -> Self {
+        self.index_qualifiers = index_qualifiers;
+        self
+    }
+
+    pub fn with_train_dict(mut self, train_dict: bool) -> Self {
+        self.train_dict = train_dict;
+        self
+    }
+}
+
+struct PendingExtensionSection {
+    id: u16,
+    raw: Vec<u8>,
+    compress: bool,
+}
+
+/// Streaming, bounded-memory `.gbp` v1-final archive writer.
+pub struct ArchiveWriter<W: Write> {
+    writer: W,
+    bytes_written: u64,
+    opts: CompressOptions,
+    dict: GlobalDict,
+    manifest: ArchiveManifest,
+    index: ArchiveIndex,
+    indexed_set: BTreeSet<String>,
+    postings_map: BTreeMap<u64, Vec<u32>>,
+    trigrams_map: BTreeMap<u32, [u8; 512]>,
+    spatial_map: BTreeMap<u32, Vec<(u64, u64)>>,
+    zstd_dict: Option<Vec<u8>>,
+    cur_batch: BatchBuilder,
+    pending_blocks: Vec<RawBlock>,
+    next_block_id: u32,
+    record_batch_count: usize,
+    global_rec_id: u32,
+    stream_accum: HashMap<u8, (u64, u64)>,
+    extension_sections: Vec<PendingExtensionSection>,
+    compat_flags: u32,
+    incompat_flags: u32,
+    wave_limit: usize,
+}
+
+impl<W: Write> ArchiveWriter<W> {
+    pub fn new(mut writer: W, opts: CompressOptions) -> Result<Self> {
+        // Write 16-byte header: GBP1 (4B) | ver (u16) | reserved (u16) | compat_flags (u32) | incompat_flags (u32)
+        writer.write_all(GBP_MAGIC)?;
+        writer.write_all(&GBP_VERSION.to_le_bytes())?;
+        writer.write_all(&0u16.to_le_bytes())?;
+        writer.write_all(&0u32.to_le_bytes())?;
+        writer.write_all(&0u32.to_le_bytes())?;
+
+        let mut indexed_set: BTreeSet<String> = DEFAULT_INDEXED_QUALIFIERS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for q in &opts.index_qualifiers {
+            indexed_set.insert(q.clone());
+        }
+        let mut index = ArchiveIndex {
+            index_mode: opts.index_mode,
+            ..Default::default()
+        };
+        index.indexed_qualifiers = indexed_set.iter().cloned().collect();
+
+        let eff_threads = if opts.threads == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        } else {
+            opts.threads
+        };
+        let wave_limit = (eff_threads * 2).clamp(2, 16);
+
+        Ok(Self {
+            writer,
+            bytes_written: 16,
+            opts,
+            dict: GlobalDict::new(),
+            manifest: ArchiveManifest::default(),
+            index,
+            indexed_set,
+            postings_map: BTreeMap::new(),
+            trigrams_map: BTreeMap::new(),
+            spatial_map: BTreeMap::new(),
+            zstd_dict: None,
+            cur_batch: BatchBuilder::new(),
+            pending_blocks: Vec::with_capacity(wave_limit),
+            next_block_id: 0,
+            record_batch_count: 0,
+            global_rec_id: 0,
+            stream_accum: HashMap::new(),
+            extension_sections: Vec::new(),
+            compat_flags: 0,
+            incompat_flags: 0,
+            wave_limit,
+        })
+    }
+
+    /// Seed a new [`ArchiveWriter`] by copying all compressed `GBLK` blocks from an existing
+    /// `.gbp` archive verbatim (zero decompression/recompression), preserving its `GlobalDict`,
+    /// `Manifest`, `ArchiveIndex`, `zstd_dict`, and query/spatial index entries.
+    pub(crate) fn from_existing_archive(
+        arch_path: &Path,
+        writer: W,
+        opts: CompressOptions,
+    ) -> Result<Self> {
+        let arch = crate::container::reader::Archive::open(arch_path)?;
+        let mut w = Self::new(writer, opts)?;
+        w.dict = arch.dict.clone();
+        w.zstd_dict = arch.zstd_dict_bytes().map(|s| s.to_vec());
+        w.copy_compatible_archive_verbatim(arch_path, &arch)?;
+        Ok(w)
+    }
+
+    /// Copy all compressed `GBLK` blocks of a compatible `Archive` verbatim into this writer.
+    pub(crate) fn copy_compatible_archive_verbatim(
+        &mut self,
+        arch_path: &Path,
+        arch: &crate::container::reader::Archive,
+    ) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        if !self.cur_batch.is_empty() {
+            let finished = std::mem::replace(&mut self.cur_batch, BatchBuilder::new()).finish();
+            self.pending_blocks.push(finished);
+            self.next_block_id += 1;
+            self.record_batch_count += 1;
+        }
+        self.flush_wave()?;
+
+        let mut f = File::open(arch_path)?;
+        let block_id_offset = self.next_block_id;
+        let rec_id_offset = self.global_rec_id;
+        let file_id_offset = self.manifest.files.len() as u32;
+
+        for bloc in &arch.index.blocks {
+            f.seek(SeekFrom::Start(bloc.offset))?;
+            let mut buf = vec![0u8; bloc.len as usize];
+            f.read_exact(&mut buf)?;
+            let offset = self.bytes_written;
+            self.writer.write_all(&buf)?;
+            self.bytes_written += bloc.len;
+            self.index.blocks.push(BlockLocation {
+                offset,
+                len: bloc.len,
+            });
+            self.next_block_id += 1;
+            if buf.len() >= 5 && buf[4] == 0 {
+                self.record_batch_count += 1;
+            }
+        }
+
+        for fe in &arch.manifest.files {
+            let mut cloned = fe.clone();
+            cloned.record_start_id += rec_id_offset;
+            self.manifest.files.push(cloned);
+        }
+        self.manifest.fallbacks.feature_fallbacks += arch.manifest.fallbacks.feature_fallbacks;
+        self.manifest.fallbacks.sequence_fallbacks += arch.manifest.fallbacks.sequence_fallbacks;
+        self.manifest.fallbacks.total_records += arch.manifest.fallbacks.total_records;
+        for &(sid, r, c) in &arch.manifest.stream_totals {
+            let entry = self.stream_accum.entry(sid).or_insert((0, 0));
+            entry.0 += r;
+            entry.1 += c;
+        }
+
+        self.compat_flags |= arch.compat_flags;
+        self.incompat_flags |= arch.incompat_flags;
+        for q in &arch.index.indexed_qualifiers {
+            if self.indexed_set.insert(q.clone()) {
+                self.index.indexed_qualifiers.push(q.clone());
+            }
+        }
+
+        for (local_rid, re) in arch.index.records.iter().enumerate() {
+            let global_rid = rec_id_offset + local_rid as u32;
+            let new_chunks = re
+                .seq_chunks
+                .iter()
+                .map(|&(bid, s, l)| (bid + block_id_offset, s, l))
+                .collect();
+            self.index.records.push(RecordIndexEntry {
+                file_id: re.file_id + file_id_offset,
+                accession: re.accession.clone(),
+                version: re.version.clone(),
+                locus_name: re.locus_name.clone(),
+                length: re.length,
+                is_circular: re.is_circular,
+                record_block_id: re.record_block_id + block_id_offset,
+                record_idx_in_block: re.record_idx_in_block,
+                seq_chunks: new_chunks,
+            });
+            self.global_rec_id += 1;
+
+            if self.opts.index_mode == IndexMode::Compact
+                && let Ok(rec) = arch.record(local_rid as u32)
+            {
+                let mut buckets = Vec::new();
+                for chunk in rec.features.chunks(SPATIAL_BUCKET_SIZE) {
+                    let mut min_s = u64::MAX;
+                    let mut max_e = 0u64;
+                    let mut any = false;
+                    for feat in chunk {
+                        if let Some((s, e)) = feat.location.span() {
+                            min_s = min_s.min(s);
+                            max_e = max_e.max(e);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        buckets.push((min_s, max_e));
+                    }
+                }
+                if !buckets.is_empty() {
+                    self.spatial_map.insert(global_rid, buckets);
+                }
+                let new_bid = re.record_block_id + block_id_offset;
+                for feat in &rec.features {
+                    for q in &feat.qualifiers {
+                        if let Some(val) = &q.value {
+                            if self.indexed_set.contains(&q.name) && q.name != "product" {
+                                self.postings_map
+                                    .entry(hash_qual_pair(&q.name, val))
+                                    .or_default()
+                                    .push(global_rid);
+                            }
+                            if q.name == "product" {
+                                let bloom = self.trigrams_map.entry(new_bid).or_insert([0u8; 512]);
+                                insert_trigrams(bloom, val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Add an optional extension section (`id >= 0x8000`) to be written in the archive footer.
+    pub fn add_extension_section(&mut self, id: u16, raw: Vec<u8>, compress: bool) -> Result<()> {
+        if id < section_id::EXTENSION_START {
+            return Err(GbarsError::InvalidArchive(format!(
+                "extension section id 0x{id:04x} must be >= 0x8000"
+            )));
+        }
+        self.compat_flags |= compat_flags::HAS_EXTENSIONS;
+        self.extension_sections
+            .push(PendingExtensionSection { id, raw, compress });
+        Ok(())
+    }
+
+    /// Stream-compress a flat-file from a `Path`.
+    pub fn add_file_path(&mut self, path: &Path, suffix: Option<String>) -> Result<()> {
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let file = File::open(path)?;
+        self.add_file_reader(filename, suffix, file)
+    }
+
+    /// Stream-compress a flat-file from any `Read` source with bounded memory.
+    pub fn add_file_reader<R: Read + 'static>(
+        &mut self,
+        filename: String,
+        suffix: Option<String>,
+        reader: R,
+    ) -> Result<()> {
+        let file_id = self.manifest.files.len() as u32;
+        let record_start_id = self.global_rec_id;
+        let mut scanner = RecordScanner::new(reader)?;
+        let mut gap_afters = Vec::new();
+
+        while let Some(sr) = scanner.next_record()? {
+            if sr.format == FlatFileFormat::UniProt {
+                self.incompat_flags |= incompat_flags::UNIPROT_FORMAT;
+            }
+            let rec = Record::parse(&sr.raw, sr.format)?;
+            gap_afters.push(sr.gap_after);
+
+            let rec_len = rec.sequence_len();
+            let is_circular = rec.is_circular();
+            let accession = rec.header.primary_accession();
+            let version = rec.header.version();
+            let locus_name = rec.header.locus().map(|l| l.name);
+
+            let is_external_seq = rec
+                .sequence
+                .as_ref()
+                .map(|s| s.body_fallback.is_none() && s.residues.len() > SEQ_CHUNK_SIZE)
+                .unwrap_or(false);
+
+            let approx_add = rec
+                .sequence
+                .as_ref()
+                .map(|s| s.residues.len() / 4)
+                .unwrap_or(0)
+                + (sr.raw.len() / 4);
+            if !self.cur_batch.is_empty()
+                && (is_external_seq
+                    || self.cur_batch.approx_bytes() + approx_add > RECORD_BATCH_TARGET_BYTES)
+            {
+                let finished = std::mem::replace(&mut self.cur_batch, BatchBuilder::new()).finish();
+                self.push_block(finished)?;
+                self.record_batch_count += 1;
+            }
+
+            let block_id = self.next_block_id;
+            let idx_in_block = self.cur_batch.record_count;
+
+            if self.opts.index_mode == IndexMode::Compact && rec.features_fallback.is_none() {
+                let mut buckets = Vec::new();
+                for chunk in rec.features.chunks(SPATIAL_BUCKET_SIZE) {
+                    let mut min_s = u64::MAX;
+                    let mut max_e = 0u64;
+                    let mut any = false;
+                    for feat in chunk {
+                        if let Some((s, e)) = feat.location.span() {
+                            min_s = min_s.min(s);
+                            max_e = max_e.max(e);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        buckets.push((min_s, max_e));
+                    }
+                }
+                if !buckets.is_empty() {
+                    self.spatial_map.insert(self.global_rec_id, buckets);
+                }
+                for feat in &rec.features {
+                    for q in &feat.qualifiers {
+                        if let Some(val) = &q.value {
+                            if self.indexed_set.contains(&q.name) && q.name != "product" {
+                                let h = hash_qual_pair(&q.name, val);
+                                self.postings_map
+                                    .entry(h)
+                                    .or_default()
+                                    .push(self.global_rec_id);
+                            }
+                            if q.name == "product" {
+                                let bloom = self.trigrams_map.entry(block_id).or_insert([0u8; 512]);
+                                insert_trigrams(bloom, val);
+                            }
+                        }
+                    }
+                }
+            }
+
+            encode_record_into_batch(
+                &rec,
+                sr.crlf,
+                &mut self.dict,
+                &mut self.cur_batch,
+                &mut self.manifest.fallbacks,
+            )?;
+
+            let mut seq_chunks = Vec::new();
+            if is_external_seq {
+                let finished = std::mem::replace(&mut self.cur_batch, BatchBuilder::new()).finish();
+                self.push_block(finished)?;
+                self.record_batch_count += 1;
+
+                let seq = rec.sequence.as_ref().unwrap();
+                let mut offset_bp = 0usize;
+                for chunk in seq.residues.chunks(SEQ_CHUNK_SIZE) {
+                    let chunk_block_id = self.next_block_id;
+                    let enc = encode_residues(chunk);
+                    if enc.is_protein_5bit {
+                        self.incompat_flags |= incompat_flags::PROTEIN_5BIT_PACKING;
+                    }
+                    let mut packed = Vec::new();
+                    let mut side = Vec::new();
+                    serialize_encoded_dna(&enc, &mut packed, &mut side);
+                    self.push_block(RawBlock {
+                        kind: BlockKind::SeqChunk,
+                        streams: vec![(StreamId::SeqPacked, packed), (StreamId::SeqSide, side)],
+                    })?;
+                    seq_chunks.push((chunk_block_id, (offset_bp + 1) as u64, chunk.len() as u64));
+                    offset_bp += chunk.len();
+                }
+            }
+
+            self.index.records.push(RecordIndexEntry {
+                file_id,
+                accession,
+                version,
+                locus_name,
+                length: rec_len,
+                is_circular,
+                record_block_id: block_id,
+                record_idx_in_block: idx_in_block,
+                seq_chunks,
+            });
+
+            self.manifest.fallbacks.total_records += 1;
+            self.global_rec_id += 1;
+        }
+
+        let meta = scanner.finish();
+        let clean_name = if meta.was_gzip && filename.ends_with(".gz") {
+            filename[..filename.len() - 3].to_string()
+        } else {
+            filename
+        };
+
+        self.manifest.files.push(FileEntry {
+            filename: clean_name,
+            suffix,
+            format: meta.format,
+            was_gzip: meta.was_gzip,
+            crlf: meta.crlf,
+            original_size: meta.original_size,
+            xxh3_128: meta.xxh3_128,
+            preamble: meta.preamble,
+            record_start_id,
+            record_count: self.global_rec_id - record_start_id,
+            gap_afters,
+        });
+
+        Ok(())
+    }
+
+    fn push_block(&mut self, block: RawBlock) -> Result<()> {
+        self.pending_blocks.push(block);
+        self.next_block_id += 1;
+        if self.pending_blocks.len() >= self.wave_limit {
+            self.flush_wave()?;
+        }
+        Ok(())
+    }
+
+    fn flush_wave(&mut self) -> Result<()> {
+        if self.pending_blocks.is_empty() {
+            return Ok(());
+        }
+        let blocks = std::mem::take(&mut self.pending_blocks);
+        for b in &blocks {
+            if b.streams.iter().any(|(sid, data)| {
+                *sid == StreamId::SeqSide && !data.is_empty() && (data[0] & 4) != 0
+            }) {
+                self.incompat_flags |= incompat_flags::PROTEIN_5BIT_PACKING;
+            }
+        }
+        if self.opts.train_dict && self.zstd_dict.is_none() {
+            let samples: Vec<&[u8]> = blocks
+                .iter()
+                .flat_map(|b| b.streams.iter().map(|(_, d)| d.as_slice()))
+                .filter(|d| d.len() >= 64)
+                .collect();
+            if samples.len() >= 4
+                && let Ok(dict) = zstd::dict::from_samples(&samples, 32 * 1024)
+                && !dict.is_empty()
+            {
+                self.zstd_dict = Some(dict);
+                self.incompat_flags |= incompat_flags::ZSTD_DICT_STREAMS;
+            }
+        }
+        let level = self.opts.level;
+        let dict_ref = self.zstd_dict.as_deref();
+        let compressed = run_with_threads(self.opts.threads, || {
+            blocks
+                .par_iter()
+                .map(|b| compress_block_with_dict(b, level, dict_ref))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        for cb in compressed {
+            let offset = self.bytes_written;
+            let len = cb.encoded_bytes.len() as u64;
+            self.index.blocks.push(BlockLocation { offset, len });
+            for (sid, raw_len, comp_len) in cb.stream_sizes {
+                let entry = self.stream_accum.entry(sid as u8).or_insert((0, 0));
+                entry.0 += raw_len as u64;
+                entry.1 += comp_len as u64;
+            }
+            self.writer.write_all(&cb.encoded_bytes)?;
+            self.bytes_written += len;
+        }
+        Ok(())
+    }
+
+    fn write_section(
+        &mut self,
+        id: u16,
+        raw: &[u8],
+        compress: bool,
+        entries: &mut Vec<SectionEntry>,
+    ) -> Result<()> {
+        let raw_xxh3_64 = xxhash_rust::xxh3::xxh3_64(raw);
+        let (codec, payload): (StreamCodec, Vec<u8>) = if compress && !raw.is_empty() {
+            let comp = zstd::bulk::compress(raw, self.opts.level)
+                .map_err(|e| GbarsError::InvalidArchive(format!("section 0x{id:04x} zstd: {e}")))?;
+            if comp.len() < raw.len() {
+                (StreamCodec::Zstd, comp)
+            } else {
+                (StreamCodec::Raw, raw.to_vec())
+            }
+        } else {
+            (StreamCodec::Raw, raw.to_vec())
+        };
+        let offset = self.bytes_written;
+        let comp_len = payload.len() as u64;
+        self.writer.write_all(&payload)?;
+        self.bytes_written += comp_len;
+        entries.push(SectionEntry {
+            id,
+            codec,
+            flags: 0,
+            offset,
+            comp_len,
+            raw_len: raw.len() as u64,
+            raw_xxh3_64,
+        });
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<ArchiveManifest> {
+        if !self.cur_batch.is_empty() {
+            let finished = std::mem::replace(&mut self.cur_batch, BatchBuilder::new()).finish();
+            self.pending_blocks.push(finished);
+            self.next_block_id += 1;
+            self.record_batch_count += 1;
+        }
+        // Check if any inline sequences in pending blocks used 5-bit protein packing
+        for b in &self.pending_blocks {
+            if b.streams.iter().any(|(sid, data)| {
+                *sid == StreamId::SeqSide && !data.is_empty() && (data[0] & 4) != 0
+            }) {
+                self.incompat_flags |= incompat_flags::PROTEIN_5BIT_PACKING;
+            }
+        }
+        self.flush_wave()?;
+
+        self.index.build_acc_map();
+
+        let mut stream_totals: Vec<(u8, u64, u64)> = std::mem::take(&mut self.stream_accum)
+            .into_iter()
+            .map(|(sid, (r, c))| (sid, r, c))
+            .collect();
+        stream_totals.sort_by_key(|x| x.0);
+        self.manifest.stream_totals = stream_totals;
+
+        let mut entries = Vec::new();
+
+        // 1. Lazy/optional sections FIRST so eager sections sit contiguous at EOF for 1-RTT prefetch
+        let write_qindex = self.opts.index_mode == IndexMode::Compact
+            && (self.record_batch_count > 1 || self.index.records.len() > 1);
+        if write_qindex {
+            let postings = std::mem::take(&mut self.postings_map);
+            let trigrams = std::mem::take(&mut self.trigrams_map);
+            let qindex = QueryIndex::from_maps(postings, trigrams);
+            if !qindex.is_empty() {
+                self.compat_flags |= compat_flags::HAS_QUERY_INDEX;
+                let qraw = qindex.serialize();
+                self.write_section(section_id::QUERY_INDEX, &qraw, true, &mut entries)?;
+            }
+        }
+
+        if self.opts.index_mode == IndexMode::Compact {
+            let smap = std::mem::take(&mut self.spatial_map);
+            let sindex = SpatialIndex::from_map(smap);
+            if !sindex.is_empty() {
+                self.compat_flags |= compat_flags::HAS_SPATIAL_INDEX;
+                let sraw = sindex.serialize();
+                self.write_section(section_id::SPATIAL_INDEX, &sraw, true, &mut entries)?;
+            }
+        }
+
+        // 2. Extension sections (0x8000+)
+        let exts = std::mem::take(&mut self.extension_sections);
+        for ext in exts {
+            self.write_section(ext.id, &ext.raw, ext.compress, &mut entries)?;
+        }
+
+        // 3. Eager sections LAST (contiguous right before SectionDirectory + 32B Trailer)
+        if let Some(zd) = self.zstd_dict.take() {
+            self.write_section(section_id::ZSTD_DICT, &zd, false, &mut entries)?;
+        }
+        let dict_raw = self.dict.serialize();
+        self.write_section(section_id::GLOBAL_DICT, &dict_raw, true, &mut entries)?;
+
+        let manifest_raw = self.manifest.serialize();
+        self.write_section(section_id::MANIFEST, &manifest_raw, true, &mut entries)?;
+
+        let index_raw = self.index.serialize();
+        self.write_section(section_id::STRUCTURAL_INDEX, &index_raw, true, &mut entries)?;
+
+        // 4. TLV Section Directory
+        let dir = SectionDirectory {
+            compat_flags: self.compat_flags,
+            incompat_flags: self.incompat_flags,
+            entries,
+        };
+        let dir_raw = dir.serialize();
+        let dir_xxh3_64 = xxhash_rust::xxh3::xxh3_64(&dir_raw);
+        let dir_offset = self.bytes_written;
+        let dir_len = dir_raw.len() as u64;
+        self.writer.write_all(&dir_raw)?;
+        self.bytes_written += dir_len;
+
+        // 5. 32-byte Fixed Trailer
+        self.writer.write_all(&dir_offset.to_le_bytes())?;
+        self.writer.write_all(&dir_len.to_le_bytes())?;
+        self.writer.write_all(&dir_xxh3_64.to_le_bytes())?;
+        self.writer.write_all(&0u32.to_le_bytes())?; // trailer_flags
+        self.writer.write_all(GBPF_MAGIC)?;
+        self.writer.flush()?;
+
+        Ok(self.manifest)
     }
 }
 
@@ -71,248 +708,16 @@ pub fn compress_inputs(
     inputs: &[InputFile],
     opts: &CompressOptions,
 ) -> Result<(Vec<u8>, ArchiveManifest)> {
-    let mut dict = GlobalDict::new();
-    let mut manifest = ArchiveManifest::default();
-    let mut index = ArchiveIndex {
-        index_mode: opts.index_mode,
-        ..Default::default()
-    };
-
-    let mut indexed_set: BTreeSet<String> = DEFAULT_INDEXED_QUALIFIERS
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    for q in &opts.index_qualifiers {
-        indexed_set.insert(q.clone());
-    }
-    index.indexed_qualifiers = indexed_set.iter().cloned().collect();
-
-    let mut postings_map: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
-    let mut trigrams_map: BTreeMap<u32, [u8; 512]> = BTreeMap::new();
-
-    let mut raw_blocks: Vec<RawBlock> = Vec::new();
-    let mut cur_batch = BatchBuilder::new();
-    let mut record_batch_count = 0usize;
-
-    let mut global_rec_id: u32 = 0;
-
-    for (file_id, inp) in inputs.iter().enumerate() {
-        let prep = prepare_input(&inp.bytes)?;
-        let split = split_records(&prep.normalized);
-        let format = split.detected_format.unwrap_or(FlatFileFormat::GenBank);
-
-        let clean_name = if prep.was_gzip && inp.filename.ends_with(".gz") {
-            inp.filename[..inp.filename.len() - 3].to_string()
-        } else {
-            inp.filename.clone()
-        };
-
-        let record_start_id = global_rec_id;
-        let mut gap_afters = Vec::with_capacity(split.records.len());
-
-        for sr in &split.records {
-            let rec = Record::parse(sr.raw, sr.format)?;
-            gap_afters.push(sr.gap_after.to_vec());
-
-            let rec_len = rec.sequence_len();
-            let is_circular = rec.is_circular();
-            let accession = rec.header.primary_accession();
-            let version = rec.header.version();
-            let locus_name = rec.header.locus().map(|l| l.name);
-
-            let is_external_seq = rec
-                .sequence
-                .as_ref()
-                .map(|s| s.body_fallback.is_none() && s.residues.len() > SEQ_CHUNK_SIZE)
-                .unwrap_or(false);
-
-            // Flush current batch before an external-seq record or when encoded bytes exceed target
-            let approx_add = rec
-                .sequence
-                .as_ref()
-                .map(|s| s.residues.len() / 4)
-                .unwrap_or(0)
-                + (sr.raw.len() / 4);
-            if !cur_batch.is_empty()
-                && (is_external_seq
-                    || cur_batch.approx_bytes() + approx_add > RECORD_BATCH_TARGET_BYTES)
-            {
-                raw_blocks.push(cur_batch.finish());
-                record_batch_count += 1;
-                cur_batch = BatchBuilder::new();
-            }
-
-            let block_id = raw_blocks.len() as u32;
-            let idx_in_block = cur_batch.record_count;
-
-            if opts.index_mode == IndexMode::Compact && rec.features_fallback.is_none() {
-                for feat in &rec.features {
-                    for q in &feat.qualifiers {
-                        if let Some(val) = &q.value {
-                            if indexed_set.contains(&q.name) && q.name != "product" {
-                                let h = hash_qual_pair(&q.name, val);
-                                postings_map.entry(h).or_default().push(global_rec_id);
-                            }
-                            if q.name == "product" {
-                                let bloom = trigrams_map.entry(block_id).or_insert([0u8; 512]);
-                                insert_trigrams(bloom, val);
-                            }
-                        }
-                    }
-                }
-            }
-
-            encode_record_into_batch(&rec, &mut dict, &mut cur_batch, &mut manifest.fallbacks)?;
-
-            let mut seq_chunks = Vec::new();
-            if is_external_seq {
-                raw_blocks.push(cur_batch.finish());
-                record_batch_count += 1;
-                cur_batch = BatchBuilder::new();
-
-                let seq = rec.sequence.as_ref().unwrap();
-                let mut offset_bp = 0usize;
-                for chunk in seq.residues.chunks(SEQ_CHUNK_SIZE) {
-                    let chunk_block_id = raw_blocks.len() as u32;
-                    let enc = encode_residues(chunk);
-                    let mut packed = Vec::new();
-                    let mut side = Vec::new();
-                    serialize_encoded_dna(&enc, &mut packed, &mut side);
-                    raw_blocks.push(RawBlock {
-                        kind: BlockKind::SeqChunk,
-                        streams: vec![(StreamId::SeqPacked, packed), (StreamId::SeqSide, side)],
-                    });
-                    seq_chunks.push((chunk_block_id, (offset_bp + 1) as u64, chunk.len() as u64));
-                    offset_bp += chunk.len();
-                }
-            }
-
-            index.records.push(RecordIndexEntry {
-                file_id: file_id as u32,
-                accession,
-                version,
-                locus_name,
-                length: rec_len,
-                is_circular,
-                record_block_id: block_id,
-                record_idx_in_block: idx_in_block,
-                seq_chunks,
-            });
-
-            manifest.fallbacks.total_records += 1;
-            global_rec_id += 1;
-        }
-
-        manifest.files.push(FileEntry {
-            filename: clean_name,
-            suffix: inp.suffix.clone(),
-            format,
-            was_gzip: prep.was_gzip,
-            crlf: prep.crlf,
-            original_size: prep.original_size as u64,
-            xxh3_128: prep.xxh3_128,
-            preamble: split.preamble.to_vec(),
-            record_start_id,
-            record_count: global_rec_id - record_start_id,
-            gap_afters,
-        });
-    }
-
-    if !cur_batch.is_empty() {
-        raw_blocks.push(cur_batch.finish());
-        record_batch_count += 1;
-    }
-
-    index.build_acc_map();
-
-    // Compress all blocks in parallel with scoped Rayon pool
-    let compressed_blocks: Vec<_> = run_with_threads(opts.threads, || {
-        raw_blocks
-            .par_iter()
-            .map(|b| compress_block(b, opts.level))
-            .collect::<Result<Vec<_>>>()
-    })?;
-
     let mut out = Vec::new();
-    out.extend_from_slice(GBP_MAGIC);
-    out.extend_from_slice(&GBP_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags
-
-    let mut stream_accum: HashMap<u8, (u64, u64)> = HashMap::new();
-    for cb in compressed_blocks {
-        let offset = out.len() as u64;
-        let len = cb.encoded_bytes.len() as u64;
-        index.blocks.push(BlockLocation { offset, len });
-        for (sid, raw_len, comp_len) in cb.stream_sizes {
-            let entry = stream_accum.entry(sid as u8).or_insert((0, 0));
-            entry.0 += raw_len as u64;
-            entry.1 += comp_len as u64;
-        }
-        out.extend_from_slice(&cb.encoded_bytes);
+    let mut writer = ArchiveWriter::new(&mut out, opts.clone())?;
+    for inp in inputs {
+        writer.add_file_reader(
+            inp.filename.clone(),
+            inp.suffix.clone(),
+            Cursor::new(inp.bytes.clone()),
+        )?;
     }
-
-    let mut stream_totals: Vec<(u8, u64, u64)> = stream_accum
-        .into_iter()
-        .map(|(sid, (r, c))| (sid, r, c))
-        .collect();
-    stream_totals.sort_by_key(|x| x.0);
-    manifest.stream_totals = stream_totals;
-
-    // Write GlobalDict
-    let dict_raw = dict.serialize();
-    let dict_comp = zstd::bulk::compress(&dict_raw, opts.level)
-        .map_err(|e| GbarsError::InvalidArchive(format!("dict zstd: {e}")))?;
-    let dict_offset = out.len() as u64;
-    let dict_len = dict_comp.len() as u64;
-    out.extend_from_slice(&dict_comp);
-
-    // Write Manifest
-    let manifest_raw = manifest.serialize();
-    let manifest_comp = zstd::bulk::compress(&manifest_raw, opts.level)
-        .map_err(|e| GbarsError::InvalidArchive(format!("manifest zstd: {e}")))?;
-    let manifest_offset = out.len() as u64;
-    let manifest_len = manifest_comp.len() as u64;
-    out.extend_from_slice(&manifest_comp);
-
-    // Write Structural Index
-    let index_raw = index.serialize();
-    let index_comp = zstd::bulk::compress(&index_raw, opts.level)
-        .map_err(|e| GbarsError::InvalidArchive(format!("index zstd: {e}")))?;
-    let index_offset = out.len() as u64;
-    let index_len = index_comp.len() as u64;
-    out.extend_from_slice(&index_comp);
-
-    // Write optional Lazy Compact Query Index (omitted when IndexMode::None or single-record/single-block)
-    let write_qindex = opts.index_mode == IndexMode::Compact
-        && (record_batch_count > 1 || index.records.len() > 1);
-    let (qindex_offset, qindex_len) = if write_qindex {
-        let qindex = QueryIndex::from_maps(postings_map, trigrams_map);
-        if qindex.is_empty() {
-            (0u64, 0u64)
-        } else {
-            let qraw = qindex.serialize();
-            let qcomp = zstd::bulk::compress(&qraw, opts.level)
-                .map_err(|e| GbarsError::InvalidArchive(format!("qindex zstd: {e}")))?;
-            let off = out.len() as u64;
-            let len = qcomp.len() as u64;
-            out.extend_from_slice(&qcomp);
-            (off, len)
-        }
-    } else {
-        (0u64, 0u64)
-    };
-
-    // Fixed 68-byte Footer
-    out.extend_from_slice(&dict_offset.to_le_bytes());
-    out.extend_from_slice(&dict_len.to_le_bytes());
-    out.extend_from_slice(&manifest_offset.to_le_bytes());
-    out.extend_from_slice(&manifest_len.to_le_bytes());
-    out.extend_from_slice(&index_offset.to_le_bytes());
-    out.extend_from_slice(&index_len.to_le_bytes());
-    out.extend_from_slice(&qindex_offset.to_le_bytes());
-    out.extend_from_slice(&qindex_len.to_le_bytes());
-    out.extend_from_slice(GBPF_MAGIC);
-
+    let manifest = writer.finish()?;
     Ok((out, manifest))
 }
 
@@ -325,7 +730,7 @@ pub fn write_file_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let tmp = temp_sibling_path(dest);
     let res = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
         drop(f);
@@ -361,8 +766,6 @@ struct BatchBuilder {
     header_bytes: usize,
     headers: Vec<u8>,
     features: FeatureBatchBuilder,
-    /// Inline non-fallback sequences buffered so multi-record batches can adaptively pick
-    /// byte-aligned (raw) vs 2-bit packed DNA encoding.
     inline_seqs: Vec<InlineSeqEntry>,
     inline_seq_bases: usize,
     external_seq_side: Vec<u8>,
@@ -400,7 +803,6 @@ impl BatchBuilder {
         write_uvarint(self.record_count as u64, &mut hdr);
         hdr.extend_from_slice(&self.headers);
 
-        // Adaptive sequence mode probe for multi-record homologous batches
         let force_raw = self.should_use_byte_aligned_seq();
         let fstreams = self.features.finish();
         let mut seq_packed = Vec::new();
@@ -466,23 +868,23 @@ impl BatchBuilder {
         let Ok(c_packed) = zstd::bulk::compress(&packed_sample, 1) else {
             return false;
         };
-        // Prefer byte-aligned when it is at least 10% smaller than 2-bit packed at zstd L1
         c_raw.len() * 10 < c_packed.len() * 9
     }
 }
 
 fn encode_record_into_batch(
     rec: &Record,
+    rec_crlf: bool,
     dict: &mut GlobalDict,
     batch: &mut BatchBuilder,
     fallbacks: &mut FallbackCounts,
 ) -> Result<()> {
     batch.record_count += 1;
 
-    // 1. Encode Header (with paragraph deduplication)
     batch.headers.push(match rec.format {
         FlatFileFormat::GenBank => 0,
         FlatFileFormat::Embl => 1,
+        FlatFileFormat::UniProt => 2,
     });
     let paras = split_header_paragraphs(&rec.header.fields, rec.format);
     write_uvarint(paras.len() as u64, &mut batch.headers);
@@ -510,7 +912,6 @@ fn encode_record_into_batch(
     }
     write_bytes(&rec.terminator, &mut batch.headers);
 
-    // 2. Encode Features (with encode-verify-fallback safety net)
     let is_embl = rec.format == FlatFileFormat::Embl;
     let mut feat_is_fallback = rec.features_fallback.is_some();
     if !feat_is_fallback {
@@ -524,7 +925,6 @@ fn encode_record_into_batch(
             if seq_ref.is_some() { Some(&gs) } else { None },
             &mut test_builder,
         );
-        // Verify round-trip in memory on this isolated record before committing to batch
         let verify_builder = clone_feature_builder(&test_builder);
         let test_streams = verify_builder.finish();
         let verified = match FeatureBatchDecoder::new(&test_streams, false, false, false) {
@@ -536,11 +936,15 @@ fn encode_record_into_batch(
                     false,
                 ) {
                     Ok((dec_feats, _)) => {
-                        let mut orig_txt = Vec::new();
-                        let mut dec_txt = Vec::new();
-                        write_feature_lines_raw(&rec.features, is_embl, &mut orig_txt);
-                        write_feature_lines_raw(&dec_feats, is_embl, &mut dec_txt);
-                        orig_txt == dec_txt
+                        if dec_feats == rec.features {
+                            true
+                        } else {
+                            let mut orig_txt = Vec::new();
+                            let mut dec_txt = Vec::new();
+                            write_feature_lines_raw(&rec.features, is_embl, &mut orig_txt);
+                            write_feature_lines_raw(&dec_feats, is_embl, &mut dec_txt);
+                            orig_txt == dec_txt
+                        }
                     }
                     Err(_) => false,
                 }
@@ -564,7 +968,6 @@ fn encode_record_into_batch(
         }
     }
 
-    // 3. Encode Sequence
     let has_sequence = rec.sequence.is_some();
     let mut seq_is_external = false;
     let mut seq_is_fallback = false;
@@ -598,7 +1001,8 @@ fn encode_record_into_batch(
     let sec_flags = (feat_is_fallback as u8)
         | ((has_sequence as u8) << 1)
         | ((seq_is_external as u8) << 2)
-        | ((seq_is_fallback as u8) << 3);
+        | ((seq_is_fallback as u8) << 3)
+        | ((rec_crlf as u8) << 4);
     batch.headers.push(sec_flags);
 
     Ok(())

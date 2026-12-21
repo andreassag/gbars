@@ -1,70 +1,117 @@
-# `.gbp` Binary Archive Format Specification (v1 — Unstable Pre-1.0)
+# File Format (`.gbp`)
 
-> **Stability note:** The `.gbp` `v1` binary layout is currently **unstable** while codecs and indexing continue to be optimized ahead of `1.0.0`. No backward compatibility is guaranteed between `0.x` releases.
+You do not need to know the `.gbp` format internals to use `gbars`. This page starts with a plain-language overview, followed by the technical specification for developers who need to inspect or implement `.gbp` files.
 
-`gbars` stores one or more GenBank (`.gb`/`.gbk`/`.gbff`) or EMBL (`.embl`) flat files in a random-access, block-compressed `.gbp` container.
+!!! warning "Pre-1.0 format stability"
+    The `.gbp` `v1` format is currently **unstable** while compression and indexing continue to improve ahead of `1.0.0`. Compatibility between `0.x` releases is not guaranteed.
 
-## 1. File Layout
+---
+
+## How It Works (Overview)
+
+General-purpose compressors like `gzip` treat a GenBank or EMBL file as one long stream of plain text. `gbars` instead splits each record into logical parts and compresses each part in the way that suits it best:
+
+- **DNA and protein sequences** are packed tightly (using 2-bit DNA coding or byte-aligned storage when closely related genomes compress better that way, plus compact tracking of lowercase letters and ambiguous bases).
+- **Standard protein translations** (`/translation=...`) are omitted whenever they match the NCBI genetic code table — storing only the few differences, if any.
+- **Repeated metadata** (like organism lineage, references, feature keys, and qualifier names) is stored once and referenced by short IDs.
+- **Locations and identifiers** (like `/locus_tag` and `/protein_id`) are stored as compact differences from the previous entry.
+- **Unusual sections** that don't fit cleanly are saved verbatim as a fallback, so restoring the original file is always exact.
+- **A footer index** stores where each record, 1 Mbp sequence chunk, and searchable qualifier lives — letting `gbars view` and `arch.fetch()` jump straight to the bytes they need without decompressing the entire archive.
+- **Checksums** protect every block, stream, footer directory, and restored file against corruption.
+
+---
+
+## File Layout
 
 ```mermaid
 flowchart LR
-    H["Header (8B): GBP1 v1"] --> B0["GBLK 0 (RecordBatch)"]
-    B0 --> B1["GBLK 1..N (RecordBatch / SeqChunk)"]
-    B1 --> D["Global Dictionary (zstd)"]
-    D --> M["Manifest + suffix + XXH3-128 (zstd)"]
-    M --> I["Structural Index (zstd)"]
-    I --> Q["Optional Lazy Query Index (zstd)"]
-    Q --> F["Fixed Footer (68B): offsets + GBPF"]
+    H["Header (16B): GBP1 v1 + flags"] --> B0["Data Block 0 (GBLK)"]
+    B0 --> B1["Data Blocks 1..N (RecordBatch / SeqChunk)"]
+    B1 --> Q["Optional Indexes & Extensions (0x0004–0x0006, 0x8000+)"]
+    Q --> D["Global Dictionary (0x0001)"]
+    D --> M["Manifest & Checksums (0x0002)"]
+    M --> I["Structural Index (0x0003)"]
+    I --> SD["Section Directory (checksummed)"]
+    SD --> F["Fixed Trailer (32B): GBPF"]
 ```
 
-All multi-byte fixed integers are **little-endian**. Variable-length integers use unsigned LEB128 (`uvarint`) or ZigZag + LEB128 (`svarint`).
+All fixed multi-byte integers are **little-endian**. Variable-length integers use unsigned LEB128 (`uvarint`) or ZigZag + LEB128 (`svarint`).
 
-## 2. Data Blocks (`GBLK`)
+---
 
-Records with sequence length `<= 1,000,000` residues are packed into `RecordBatch` blocks targeting ~2 MB encoded bytes. Records with `> 1,000,000` residues emit a `RecordBatch` block for metadata/features followed by `SeqChunk` blocks of `1,000,000` residues each.
+## Technical Specification
 
-For multi-record batches (`>= 2` nucleotide inline sequences totaling `>= 8,192` bases), the encoder runs a fast `zstd` level-1 sample probe comparing 2-bit packed DNA against byte-aligned residues (`is_raw = true`), automatically selecting byte-aligned encoding when homologous cohorts compress at least 10% smaller (preserving LZ77 alignment across `len % 4 != 0` indels).
+=== "Header & trailer"
 
-Each block begins with:
+    **File header (16 bytes at offset 0):**
 
-- `magic`: `b"GBLK"` (4 bytes)
-- `kind`: `u8` (`0` = `RecordBatch`, `1` = `SeqChunk`)
-- `raw_xxh3_64`: `u64` (XXH3-64 checksum over `(stream_id || raw_stream_bytes)` for all non-empty streams)
-- `stream_count`: `uvarint`
-- `stream_directory`: `stream_count` entries of `(stream_id: u8, codec: u8 [0=Raw, 1=Zstd], raw_len: uvarint, comp_len: uvarint)`
-- `payloads`: concatenated compressed stream payloads in directory order.
+    | Field | Type | Description |
+    |---|---|---|
+    | `magic` | `[u8; 4]` | `b"GBP1"` |
+    | `version` | `u16` | Format version (`1`) |
+    | `reserved` | `u16` | Reserved (`0`) |
+    | `compat_flags` | `u32` | Optional features readers may safely ignore |
+    | `incompat_flags` | `u32` | Required features; readers must reject unknown bits |
 
-### Stream IDs
+    **Fixed trailer (32 bytes at EOF):**
 
-| ID | Name | Contents |
-|---:|---|---|
-| 1 | `headers` | Record count, format, header paragraph refs/inline data, `FEATURES`/`FH` header lines, mid-lines, terminator, section flags |
-| 2 | `feat_keys` | Feature count, dictionary-encoded feature key IDs (ASCII-sorted INSDC v11.4 seeds), qualifier counts |
-| 3 | `locations` | Columnar `[tags \| delta_starts \| lengths \| literals]` with `SameRange` (tag `5`) and `SameLiteral` (tag `6`) for consecutive identical coordinates |
-| 4 | `qual_keys` | Dictionary-encoded qualifier name IDs (ASCII-sorted INSDC v11.4 seeds) and value/quoting flags |
-| 5 | `translations` | `/translation` elision tags: `0` = Exact match, `1` = `<= 8` substitutions, `2` = Literal |
-| 6 | `ids` | Prefix + zero-padded counter delta encoding for `/locus_tag`, `/old_locus_tag`, `/protein_id` |
-| 7 | `q_db_xref` | `/db_xref` values partitioned by `<DB>:` prefix with trailing-integer `svarint` delta coding and 16-entry MRU ring |
-| 8 | `q_values` | All other string qualifier values grouped per `qual_key_id`, `0x00`-delimited (`0x1F` escape for bytes `<= 0x1F`), with 16-entry MRU ring (`0x01..=0x10`) |
-| 9 | `layouts` | Wrapping layout mode (`0`=canonical 58, `1`=canonical 59, `2`=explicit lengths, `3`=raw segments) |
-| 10 | `seq_packed` | 2-bit packed ACGT (`A=0, C=1, G=2, T=3`, 4 bases/byte LSB-first) or raw byte-aligned / protein residues |
-| 11 | `seq_side` | Sequence header tag, length, default case, sparse non-ACGT IUPAC runs, sparse case-flip runs |
-| 12 | `fallback` | Verbatim raw bytes for any section that did not round-trip identically |
+    | Field | Type | Description |
+    |---|---|---|
+    | `dir_offset` | `u64` | Byte offset of the TLV section directory |
+    | `dir_len` | `u64` | Length in bytes of the TLV section directory |
+    | `dir_xxh3_64` | `u64` | `XXH3-64` checksum of the section directory |
+    | `trailer_flags` | `u32` | Reserved trailer flags |
+    | `magic` | `[u8; 4]` | `b"GBPF"` |
 
-## 3. Footer Sections & Fixed Footer (68 bytes at EOF)
+=== "Data blocks (`GBLK`)"
 
-- **Manifest:** stores per-file metadata including `suffix: Option<String>` (original extension without leading dot, `Some("")` for no/numeric extension, or `None` for `stdin`), enabling rename-safe extension restoration (`file1.gbk` → `file1.gbp` → renamed `file2.gbp` → `file2.gbk`).
-- **Structural Index (eagerly loaded on open):** stores `index_mode`, block `(offset, len)` directory, record metadata, external `SeqChunk` descriptors, and `indexed_qualifiers`.
-- **Query Index (lazily loaded on `Archive::query()`):** omitted (`qindex_len = 0`) when `index_mode = none` or for single-record, single-block archives; otherwise stores sorted delta-coded 64-bit `XXH3(qual_name\0value)` hash postings → delta-coded `record_id`s, plus a 512-byte (4096-bit) lowercase trigram Bloom filter per `RecordBatch` block for `/product` substring pruning.
+    Records with sequence length `<= 1,000,000` residues are grouped into `RecordBatch` blocks targeting ~2 MB of encoded data. Records longer than `1,000,000` residues store metadata and features in a `RecordBatch` block, followed by separate `SeqChunk` blocks of `1,000,000` residues each so region queries only decode overlapping chunks.
 
-Fixed footer layout (68 bytes at EOF):
+    For multi-record batches (`>= 2` inline nucleotide sequences totaling `>= 8,192` bases), the encoder compares 2-bit packed DNA against byte-aligned bases using a fast `zstd` level-1 probe, choosing byte-aligned mode when it is at least 10% smaller (helpful for homologous cohorts with indels).
 
-- `dict_offset`: `u64`
-- `dict_len`: `u64`
-- `manifest_offset`: `u64`
-- `manifest_len`: `u64`
-- `index_offset`: `u64`
-- `index_len`: `u64`
-- `qindex_offset`: `u64`
-- `qindex_len`: `u64`
-- `magic`: `b"GBPF"` (4 bytes)
+    Each block starts with:
+
+    - `magic`: `b"GBLK"` (4 bytes)
+    - `kind`: `u8` (`0` = `RecordBatch`, `1` = `SeqChunk`)
+    - `raw_xxh3_64`: `u64` (`XXH3-64` over `(stream_id || raw_stream_bytes)` for all non-empty streams)
+    - `stream_count`: `uvarint`
+    - `stream_directory`: `stream_count` entries of `(stream_id: u8, codec: u8 [0=Raw, 1=Zstd, 2=ZstdDict], raw_len: uvarint, comp_len: uvarint, raw_xxh3_32: u32)`
+    - `payloads`: concatenated compressed stream payloads in directory order
+
+=== "Streams (1–12)"
+
+    | ID | Name | Contents |
+    |---:|---|---|
+    | 1 | `headers` | Record count, format, header field refs/inline data, `FEATURES`/`FH` headers, mid-lines, terminator, section flags |
+    | 2 | `feat_keys` | Feature count, dictionary-encoded feature key IDs (ASCII-sorted INSDC v11.4 seeds), qualifier counts |
+    | 3 | `locations` | Columnar `[tags \| delta_starts \| lengths \| literals]` with `SameRange` (tag `5`) and `SameLiteral` (tag `6`) |
+    | 4 | `qual_keys` | Dictionary-encoded qualifier name IDs (ASCII-sorted INSDC v11.4 seeds) and value/quoting flags |
+    | 5 | `translations` | `/translation` elision tags: `0` = exact match, `1` = `<= 8` substitutions, `2` = literal |
+    | 6 | `ids` | Prefix + zero-padded counter deltas for `/locus_tag`, `/old_locus_tag`, and `/protein_id` |
+    | 7 | `q_db_xref` | `/db_xref` values grouped by `<DB>:` prefix with trailing-integer `svarint` deltas and a 16-entry MRU ring |
+    | 8 | `q_values` | Remaining string qualifier values grouped per `qual_key_id`, `0x00`-delimited (`0x1F` escape for bytes `<= 0x1F`), with a 16-entry MRU ring (`0x01..=0x10`) |
+    | 9 | `layouts` | Line-wrapping layout mode (`0` = canonical 58, `1` = canonical 59, `2` = explicit lengths, `3` = raw segments) |
+    | 10 | `seq_packed` | 2-bit packed ACGT (`A=0, C=1, G=2, T=3`, 4 bases/byte LSB-first), byte-aligned DNA, or protein residues (including optional 5-bit packing) |
+    | 11 | `seq_side` | Sequence header tag, length, default case, sparse non-ACGT IUPAC runs, sparse case-flip runs |
+    | 12 | `fallback` | Verbatim raw bytes for any section that did not round-trip identically |
+
+=== "Footer sections & flags"
+
+    Optional sections are written before the three eager sections so metadata needed at open time stays contiguous near EOF:
+
+    | Section ID | Name | Loading | Purpose |
+    |---:|---|---|---|
+    | `0x0001` | Global Dictionary | Eager | Shared header strings, references, taxonomy, and dictionary seeds |
+    | `0x0002` | Manifest | Eager | File entries, original extensions (`suffix`), `XXH3-128` checksums, fallback totals |
+    | `0x0003` | Structural Index | Eager | Block offsets, record entries, accession lookup map, sequence chunk locations |
+    | `0x0004` | Query Index | Lazy | Compact hash postings and trigram Bloom filters (omitted for single-record, single-block archives or `--no-index`) |
+    | `0x0005` | Spatial Index | Lazy | 64-feature `(min_start, max_end)` buckets per record for region queries |
+    | `0x0006` | Zstd Dictionary | Lazy | Optional trained `zstd` dictionary (`--train-dict`) |
+    | `0x8000+` | Extension Sections | Lazy | Reserved ID range for plugins and extensions |
+
+    **Core compatibility flags:**
+
+    - `compat_flags`: `HAS_QUERY_INDEX` (`1 << 0`), `HAS_SPATIAL_INDEX` (`1 << 1`), `HAS_EXTENSIONS` (`1 << 2`)
+    - `incompat_flags`: `ZSTD_DICT_STREAMS` (`1 << 0`), `PROTEIN_5BIT_PACKING` (`1 << 1`), `UNIPROT_FORMAT` (`1 << 2`)
+
+    The TLV section directory lists `compat_flags`, `incompat_flags`, and `(id: u16, codec: u8, flags: u8, offset, comp_len, raw_len, raw_xxh3_64)` entries.

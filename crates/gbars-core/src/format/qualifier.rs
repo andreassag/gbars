@@ -96,6 +96,23 @@ impl Qualifier {
     }
 }
 
+pub const GENPEPT_FEATURE_KEYS: &[&str] = &[
+    "Bond",
+    "Het",
+    "MatPeptide",
+    "Preprotein",
+    "Proprotein",
+    "Protein",
+    "Region",
+    "SecStr",
+    "SigPeptide",
+    "Site",
+];
+
+pub fn is_known_genpept_feature_key(key: &str) -> bool {
+    GENPEPT_FEATURE_KEYS.binary_search(&key).is_ok()
+}
+
 pub fn is_no_space_qualifier(name: &str) -> bool {
     matches!(
         name,

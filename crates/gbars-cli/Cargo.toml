@@ -20,6 +20,7 @@ path = "../../tests/integration/cli.rs"
 gbars-core.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

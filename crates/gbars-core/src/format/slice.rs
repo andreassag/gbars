@@ -56,7 +56,9 @@ pub fn slice_record_with_residues(
     let new_seq = if let Some(residues) = pre_sliced_residues {
         let header_line = match rec.format {
             FlatFileFormat::GenBank => b"ORIGIN      ".to_vec(),
-            FlatFileFormat::Embl => format_sq_header(&residues).into_bytes(),
+            FlatFileFormat::Embl | FlatFileFormat::UniProt => {
+                format_sq_header(&residues).into_bytes()
+            }
         };
         Some(Sequence {
             header_line,
@@ -75,7 +77,9 @@ pub fn slice_record_with_residues(
             }
             let header_line = match rec.format {
                 FlatFileFormat::GenBank => b"ORIGIN      ".to_vec(),
-                FlatFileFormat::Embl => format_sq_header(&residues).into_bytes(),
+                FlatFileFormat::Embl | FlatFileFormat::UniProt => {
+                    format_sq_header(&residues).into_bytes()
+                }
             };
             Sequence {
                 header_line,
@@ -240,7 +244,7 @@ pub fn slice_record_with_residues(
                     raw_lines: vec![line.into_bytes()],
                 });
             }
-            FlatFileFormat::Embl => {
+            FlatFileFormat::Embl | FlatFileFormat::UniProt => {
                 let line = format!("CC   {comment_text}");
                 new_fields.push(HeaderField {
                     keyword: "CC".into(),
@@ -290,6 +294,7 @@ pub fn slice_record_with_residues(
             b"FH   Key             Location/Qualifiers".to_vec(),
             b"FH".to_vec(),
         ],
+        FlatFileFormat::UniProt => Vec::new(),
     };
 
     Ok(Record {

@@ -1,11 +1,14 @@
 use crate::error::Result;
 use crate::format::Record;
 use crate::format::embl::format_sq_header;
-use crate::format::qualifier::{QualifierValueKind, is_known_feature_key, lookup_qualifier_kind};
+use crate::format::qualifier::{
+    QualifierValueKind, is_known_feature_key, is_known_genpept_feature_key, lookup_qualifier_kind,
+};
 use crate::io::{FlatFileFormat, prepare_input, split_records};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Severity {
     Error,
     Warning,
@@ -40,59 +43,122 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-pub fn validate_bytes(filename: &str, raw: &[u8]) -> Result<Vec<Diagnostic>> {
-    let prep = prepare_input(raw)?;
-    let split = split_records(&prep.normalized);
-    let mut diags = Vec::new();
+/// Pluggable validation rule for extending `gbars validate` (e.g. GxP / ST.26 packs).
+pub trait ValidationRule: Send + Sync {
+    fn name(&self) -> &str;
+    fn validate_record(
+        &self,
+        filename: &str,
+        rec_line: usize,
+        rec: &Record,
+        diags: &mut Vec<Diagnostic>,
+    );
+}
 
-    if split.records.is_empty() {
-        diags.push(Diagnostic {
-            file: filename.to_string(),
-            line: 1,
-            severity: Severity::Error,
-            rule_id: "REC000",
-            message: "no GenBank (LOCUS) or EMBL (ID) records found".into(),
-            spec_ref: "gbrel §3.4 / usrman §3.1",
-        });
-        return Ok(diags);
+struct DefaultInsdcRule;
+
+impl ValidationRule for DefaultInsdcRule {
+    fn name(&self) -> &str {
+        "insdc-v11.4"
     }
 
-    let mut base_line = 1usize + split.preamble.iter().filter(|&&b| b == b'\n').count();
+    fn validate_record(
+        &self,
+        filename: &str,
+        rec_line: usize,
+        rec: &Record,
+        diags: &mut Vec<Diagnostic>,
+    ) {
+        validate_record(filename, rec_line, rec, diags);
+    }
+}
 
-    for sr in &split.records {
-        let max_len = match sr.format {
-            FlatFileFormat::GenBank => 79,
-            FlatFileFormat::Embl => 80,
-        };
-        for (idx, line) in sr.raw.split(|&b| b == b'\n').enumerate() {
-            if line.len() > max_len {
-                diags.push(Diagnostic {
-                    file: filename.to_string(),
-                    line: base_line + idx,
-                    severity: Severity::Warning,
-                    rule_id: if sr.format == FlatFileFormat::GenBank {
-                        "GB001"
-                    } else {
-                        "EMBL001"
-                    },
-                    message: format!("line length {} exceeds {max_len} characters", line.len()),
-                    spec_ref: if sr.format == FlatFileFormat::GenBank {
-                        "gbrel §3.4.1"
-                    } else {
-                        "usrman §3.2"
-                    },
-                });
-            }
+/// Extensible validator combining built-in INSDC rules with custom [`ValidationRule`]s.
+pub struct Validator {
+    rules: Vec<Box<dyn ValidationRule>>,
+}
+
+impl Default for Validator {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl Validator {
+    pub fn new() -> Self {
+        Self { rules: Vec::new() }
+    }
+
+    pub fn with_defaults() -> Self {
+        let mut v = Self::new();
+        v.register(Box::new(DefaultInsdcRule));
+        v
+    }
+
+    pub fn register(&mut self, rule: Box<dyn ValidationRule>) {
+        self.rules.push(rule);
+    }
+
+    pub fn validate_bytes(&self, filename: &str, raw: &[u8]) -> Result<Vec<Diagnostic>> {
+        let prep = prepare_input(raw)?;
+        let split = split_records(&prep.normalized);
+        let mut diags = Vec::new();
+
+        if split.records.is_empty() {
+            diags.push(Diagnostic {
+                file: filename.to_string(),
+                line: 1,
+                severity: Severity::Error,
+                rule_id: "REC000",
+                message: "no GenBank (LOCUS) or EMBL (ID) records found".into(),
+                spec_ref: "gbrel §3.4 / usrman §3.1",
+            });
+            return Ok(diags);
         }
 
-        let rec = Record::parse(sr.raw, sr.format)?;
-        validate_record(filename, base_line, &rec, &mut diags);
+        let mut base_line = 1usize + split.preamble.iter().filter(|&&b| b == b'\n').count();
 
-        base_line += sr.raw.iter().filter(|&&b| b == b'\n').count();
-        base_line += sr.gap_after.iter().filter(|&&b| b == b'\n').count();
+        for sr in &split.records {
+            let max_len = match sr.format {
+                FlatFileFormat::GenBank => 79,
+                FlatFileFormat::Embl | FlatFileFormat::UniProt => 80,
+            };
+            for (idx, line) in sr.raw.split(|&b| b == b'\n').enumerate() {
+                if line.len() > max_len {
+                    diags.push(Diagnostic {
+                        file: filename.to_string(),
+                        line: base_line + idx,
+                        severity: Severity::Warning,
+                        rule_id: if sr.format == FlatFileFormat::GenBank {
+                            "GB001"
+                        } else {
+                            "EMBL001"
+                        },
+                        message: format!("line length {} exceeds {max_len} characters", line.len()),
+                        spec_ref: if sr.format == FlatFileFormat::GenBank {
+                            "gbrel §3.4.1"
+                        } else {
+                            "usrman §3.2"
+                        },
+                    });
+                }
+            }
+
+            let rec = Record::parse(sr.raw, sr.format)?;
+            for rule in &self.rules {
+                rule.validate_record(filename, base_line, &rec, &mut diags);
+            }
+
+            base_line += sr.raw.iter().filter(|&&b| b == b'\n').count();
+            base_line += sr.gap_after.iter().filter(|&&b| b == b'\n').count();
+        }
+
+        Ok(diags)
     }
+}
 
-    Ok(diags)
+pub fn validate_bytes(filename: &str, raw: &[u8]) -> Result<Vec<Diagnostic>> {
+    Validator::with_defaults().validate_bytes(filename, raw)
 }
 
 fn validate_record(filename: &str, rec_line: usize, rec: &Record, diags: &mut Vec<Diagnostic>) {
@@ -168,6 +234,21 @@ fn validate_record(filename: &str, rec_line: usize, rec: &Record, diags: &mut Ve
                 None
             }
         }
+        FlatFileFormat::UniProt => {
+            if let Some(uid) = rec.header.uniprot_id() {
+                Some(uid.length)
+            } else {
+                diags.push(Diagnostic {
+                    file: filename.to_string(),
+                    line: rec_line,
+                    severity: Severity::Error,
+                    rule_id: "UP001",
+                    message: "malformed or missing UniProt ID line".into(),
+                    spec_ref: "UniProtKB flat file manual",
+                });
+                None
+            }
+        }
     };
 
     if let (Some(dlen), Some(seq)) = (declared_len, &rec.sequence) {
@@ -200,7 +281,8 @@ fn validate_record(filename: &str, rec_line: usize, rec: &Record, diags: &mut Ve
     }
 
     // Validate features
-    let is_protein = rec.header.locus().map(|l| l.unit == "aa").unwrap_or(false);
+    let is_protein = rec.format == FlatFileFormat::UniProt
+        || rec.header.locus().map(|l| l.unit == "aa").unwrap_or(false);
     let mut has_source = false;
     let max_coord = declared_len.or_else(|| rec.sequence.as_ref().map(|s| s.residues.len() as u64));
 
@@ -217,6 +299,26 @@ fn validate_record(filename: &str, rec_line: usize, rec: &Record, diags: &mut Ve
                     rule_id: "FT004",
                     message: "source feature missing mandatory /organism or /mol_type".into(),
                     spec_ref: "FT v11.4 §7.2",
+                });
+            }
+        } else if is_protein && rec.format == FlatFileFormat::GenBank {
+            if feat.key == "Protein" && !feat.qualifiers.iter().any(|q| q.name == "product") {
+                diags.push(Diagnostic {
+                    file: filename.to_string(),
+                    line: rec_line,
+                    severity: Severity::Warning,
+                    rule_id: "GP002",
+                    message: "GenPept Protein feature missing /product qualifier".into(),
+                    spec_ref: "NCBI GenPept",
+                });
+            } else if !is_known_genpept_feature_key(&feat.key) && !is_known_feature_key(&feat.key) {
+                diags.push(Diagnostic {
+                    file: filename.to_string(),
+                    line: rec_line,
+                    severity: Severity::Warning,
+                    rule_id: "GP001",
+                    message: format!("unknown GenPept feature key '{}'", feat.key),
+                    spec_ref: "NCBI GenPept",
                 });
             }
         } else if !is_protein && !is_known_feature_key(&feat.key) {

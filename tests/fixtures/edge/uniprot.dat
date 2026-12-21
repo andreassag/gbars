@@ -1,0 +1,13 @@
+ID   TEST_HUMAN              Reviewed;         20 AA.
+AC   P99999;
+DT   01-JAN-2026, integrated into UniProtKB/Swiss-Prot.
+DE   RecName: Full=Synthetic test protein;
+GN   Name=TEST1;
+OS   Homo sapiens (Human).
+OC   Eukaryota; Metazoa; Chordata; Craniata; Vertebrata; Euteleostomi; Mammalia.
+FT   CHAIN           1..20
+FT                   /note="Synthetic test protein"
+FT                   /id="PRO_0000000001"
+SQ   SEQUENCE   20 AA;  2200 MW;  0000000000000000 CRC64;
+     MKVLWAALLV TF*ABC-DEF
+//

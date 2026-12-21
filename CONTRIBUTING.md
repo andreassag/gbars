@@ -2,9 +2,15 @@
 
 Thank you for your interest in contributing to `gbars`!
 
+## Prerequisites
+
+- A recent [Rust toolchain](https://rustup.rs/)
+- [`uv`](https://docs.astral.sh/uv/) (manages Python environments, dev tools, and doc dependencies)
+- Optional: `cargo-deny` (for `make check`) and `cargo-llvm-cov` (for Rust coverage reports)
+
 ## Development Setup
 
-1. Clone the repository and install Python dependencies (`dev` + `docs` groups) and git hooks:
+1. Clone the repository and install Python dependencies and git hooks:
 
    ```bash
    git clone https://github.com/andreassag/gbars.git
@@ -12,27 +18,38 @@ Thank you for your interest in contributing to `gbars`!
    make setup
    ```
 
-2. Optionally download the public INSDC spec documents and large real-world test fixtures (*E. coli* K-12, 38-contig RefSeq WGS):
+2. Optionally download the public INSDC specification files and large real-world test fixtures (*E. coli* K-12, 38-contig RefSeq WGS, and more):
 
    ```bash
-   make specs
-   make fixtures
+   ./scripts/fetch_specs.sh
+   ./scripts/fetch_fixtures.sh
    ```
 
-## Common Workflows (`Makefile`)
+## Common Commands (`Makefile`)
 
 | Command | Description |
 |---|---|
-| `make build` | Build release Rust workspace & install editable Python extension |
-| `make test` | Run Rust unit/property/CLI tests and Python `pytest` suite |
-| `make lint` | Run `cargo fmt --check`, `cargo clippy -- -D warnings`, `ruff`, and `mypy` |
-| `make audit` | Run `cargo deny check --offline` (licenses & RustSec advisories) |
-| `make coverage` | Generate Rust (`cargo-llvm-cov`) and Python (`pytest-cov`) coverage reports |
-| `make docs` | Build MkDocs Material site + `cargo doc` into `site/` |
-| `make docs-serve` | Preview docs locally at `http://127.0.0.1:8000` |
+| `make setup` | Install Python dev/docs dependencies and git pre-commit/pre-push hooks |
+| `make build` | Build release Rust binaries (`gbars-core`, `gbars-cli`) and install the editable Python extension |
+| `make fmt` | Format Rust and Python source files |
+| `make lint` | Check formatting, `clippy` (warnings as errors), `ruff`, and `mypy` |
+| `make test` | Run Rust unit/property/CLI tests and the Python `pytest` suite |
+| `make check` | Run `lint`, `test`, and `cargo deny --offline check` |
+| `make docs` | Build the MkDocs site and Rust API docs into `site/` |
+| `make clean` | Remove build, coverage, and docs artifacts |
 
-## INSDC Policy
+## Additional Useful Commands
 
-`gbars` is a implementation derived exclusively from public INSDC, NCBI GenBank (`gbrel.txt`), EMBL-EBI (`usrman.txt`), and NCBI `gc.prt` specifications. Do not copy code from GPL-licensed parsers or proprietary implementations.
+- **Preview docs locally:** `uv run --group docs mkdocs serve` (opens at `http://127.0.0.1:8000`)
+- **Coverage reports (also checked in CI):**
+  ```bash
+  cargo llvm-cov --workspace --exclude gbars-py --fail-under-lines 80 --lcov --output-path coverage/rust.lcov
+  uv run pytest --cov=gbars --cov-fail-under=80 --cov-report=term-missing
+  ```
+- **Benchmarks:** `uv run python scripts/benchmark.py`
 
-All contributions must preserve the **bit-for-bit lossless round-trip invariant** on same-format compression and decompression.
+## Standards & Lossless Guarantee
+
+`gbars` is an implementation derived solely from public INSDC, NCBI GenBank (`gbrel.txt`), EMBL-EBI (`usrman.txt`), NCBI `gc.prt`, and UniProt flat-file specifications. Do not copy code from GPL-licensed parsers or proprietary implementations.
+
+All contributions must preserve exact byte-for-byte round-trip reconstruction when compressing and decompressing in the same format.

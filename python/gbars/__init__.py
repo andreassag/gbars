@@ -10,10 +10,14 @@ from gbars._gbars import (
     Record,
     __version__,
     _Archive,
+    append_archive_py,
     compress_archive,
     decompress_archive,
+    merge_archive_py,
+    repack_archive_py,
     validate_file,
 )
+from gbars._plugins import list_plugins, open_uri
 
 
 class Archive:
@@ -54,9 +58,16 @@ class Archive:
         gene: str | None = None,
         locus_tag: str | None = None,
         product: str | None = None,
+        region: tuple[int, int] | None = None,
+        organism: str | None = None,
+        taxonomy: str | None = None,
+        qualifier_prefixes: dict[str, str] | None = None,
+        qualifier_regexes: dict[str, str] | None = None,
         **qualifiers: str,
     ) -> list[Feature]:
         extra = list(qualifiers.items()) if qualifiers else None
+        prefs = list(qualifier_prefixes.items()) if qualifier_prefixes else None
+        rexs = list(qualifier_regexes.items()) if qualifier_regexes else None
         return self._inner.query_features(
             accession=accession,
             feature=feature,
@@ -64,6 +75,11 @@ class Archive:
             locus_tag=locus_tag,
             product=product,
             qualifiers=extra,
+            region=region,
+            organism=organism,
+            taxonomy=taxonomy,
+            qualifier_prefixes=prefs,
+            qualifier_regexes=rexs,
         )
 
     def info(self) -> dict[str, Any]:
@@ -71,6 +87,12 @@ class Archive:
 
     def verify(self, *, threads: int = 0) -> None:
         self._inner.verify(threads=threads)
+
+    def extension_sections(self) -> list[dict[str, int]]:
+        return self._inner.extension_sections()
+
+    def read_extension_section(self, section_id: int) -> bytes | None:
+        return self._inner.read_extension_section(section_id)
 
 
 def compress(
@@ -81,8 +103,9 @@ def compress(
     threads: int = 0,
     index_mode: str = "compact",
     index_qualifiers: Sequence[str] | None = None,
+    train_dict: bool = False,
 ) -> None:
-    """Compress one or more GenBank/EMBL files into a `.gbp` archive."""
+    """Compress one or more GenBank/EMBL/UniProt files into a `.gbp` archive."""
     if isinstance(src, (str, os.PathLike)):
         inputs = [os.fspath(src)]
     else:
@@ -95,6 +118,67 @@ def compress(
         threads=threads,
         index_mode=index_mode,
         index_qualifiers=idx_q,
+        train_dict=train_dict,
+    )
+
+
+def merge(
+    srcs: Sequence[str | os.PathLike[str]],
+    dst: str | os.PathLike[str],
+    *,
+    level: int = 19,
+    threads: int = 0,
+    index_mode: str = "compact",
+) -> None:
+    """Merge multiple `.gbp` archives into `dst` without recompressing compatible blocks."""
+    merge_archive_py(
+        [os.fspath(p) for p in srcs],
+        os.fspath(dst),
+        level=level,
+        threads=threads,
+        index_mode=index_mode,
+    )
+
+
+def append(
+    archive: str | os.PathLike[str],
+    new_inputs: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+    dst: str | os.PathLike[str] | None = None,
+    *,
+    level: int = 19,
+    threads: int = 0,
+) -> None:
+    """Append new flat files to an existing `.gbp` archive."""
+    if isinstance(new_inputs, (str, os.PathLike)):
+        inputs = [os.fspath(new_inputs)]
+    else:
+        inputs = [os.fspath(p) for p in new_inputs]
+    append_archive_py(
+        os.fspath(archive),
+        inputs,
+        os.fspath(dst) if dst is not None else None,
+        level=level,
+        threads=threads,
+    )
+
+
+def repack(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str] | None = None,
+    *,
+    level: int = 19,
+    threads: int = 0,
+    index_mode: str = "compact",
+    train_dict: bool = False,
+) -> None:
+    """Repack an existing `.gbp` archive with new compression/index options."""
+    repack_archive_py(
+        os.fspath(src),
+        os.fspath(dst) if dst is not None else None,
+        level=level,
+        threads=threads,
+        index_mode=index_mode,
+        train_dict=train_dict,
     )
 
 
@@ -109,7 +193,9 @@ def decompress(
 
 
 def open(path: str | os.PathLike[str]) -> Archive:
-    """Open a `.gbp` archive for random-access reading."""
+    """Open a `.gbp` archive for random-access reading (or dispatch `scheme://` URIs to plugins)."""
+    if isinstance(path, str) and "://" in path:
+        return open_uri(path)  # type: ignore[no-any-return]
     return Archive(path)
 
 
@@ -124,8 +210,12 @@ __all__ = [
     "Feature",
     "Record",
     "__version__",
+    "append",
     "compress",
     "decompress",
+    "list_plugins",
+    "merge",
     "open",
+    "repack",
     "validate",
 ]

@@ -1,10 +1,20 @@
 # Benchmarks
 
-Measured on Linux (`x86_64`) with release builds (`gbars` v0.2.0, level 19 default and level 3 vs `gzip -6` and `xz -9`):
+Measured on Linux (`x86_64`) with release builds of `gbars` v0.2.0-rc.1 comparing the default level (**L19**) and fast level (**L3**) against `gzip -6` and `xz -9`.
 
-## Compression Ratio & Throughput
+## How to Read These Numbers
 
-| Dataset | Tool | Raw (B) | Compressed (B) | Ratio vs Raw | vs gzip -6 | Comp Speed | Decomp Speed |
+- **`gbars (L19)`** is the default setting and favors the smallest archive size.
+- **`gbars (L3)`** is a faster setting suited for temporary storage or quick pipeline steps.
+- **Ratio vs Raw** shows how many times smaller the compressed file is than the original text (higher is better).
+- **vs `gzip -6`** shows how many times smaller the file is than `gzip -6`.
+- Every tested dataset achieved **0 feature fallbacks**, **0 sequence fallbacks**, and an **exact byte-for-byte restore** verified by checksums.
+
+---
+
+## Compression Ratio & Speed
+
+| Dataset | Tool | Raw (B) | Compressed (B) | Ratio vs Raw | vs `gzip -6` | Comp Speed | Decomp Speed |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `NC_000913.3.gb` (*E. coli* K-12) | **gbars (L19)** | 11,450,917 | **1,278,428** | **8.96x** | **2.54x** | 19.9 MB/s | 87.5 MB/s |
 | `NC_000913.3.gb` (*E. coli* K-12) | gbars (L3) | 11,450,917 | 1,318,183 | 8.69x | 2.46x | 33.9 MB/s | 98.6 MB/s |
@@ -31,9 +41,32 @@ Measured on Linux (`x86_64`) with release builds (`gbars` v0.2.0, level 19 defau
 | `S_cerevisiae_R64.gbff` (17-chr yeast, 33 MB) | gzip -6 | 33,027,759 | 9,345,150 | 3.53x | 1.00x | 9.9 MB/s | 294.6 MB/s |
 | `S_cerevisiae_R64.gbff` (17-chr yeast, 33 MB) | xz -9 | 33,027,759 | 6,764,324 | 4.88x | 1.38x | 1.3 MB/s | 79.6 MB/s |
 
-All six datasets achieved **0 feature fallbacks** and **0 sequence fallbacks** with 100% bit-for-bit round-trip fidelity (`XXH3-128` verified).
+Closely related cohorts like `sarscov2_200.gb` compress dramatically smaller because `gbars` groups shared annotations and aligns similar sequences across records.
 
-## Random-Access CLI Query & Fetch Latency
+---
 
-- `NC_000913.3.gb` (11.45 MB): `gbars view --region NC_000913:1000-5000` in **47.6 ms**; `gbars view --feature CDS --gene rpoB --fasta --translate` in **25.1 ms**.
-- `S_cerevisiae_R64.gbff` (33.03 MB, 17 chromosomes): `gbars view --region NC_001133:10000-15000` in **16.8 ms**; `gbars view --feature CDS --gene ACT1 --fasta --translate` in **23.5 ms**.
+## Random-Access Query & Slice Speed
+
+| Dataset | Operation | Time |
+|---|---|---:|
+| `NC_000913.3.gb` (11.45 MB) | `gbars view --region NC_000913:1000-5000` | **47.6 ms** |
+| `NC_000913.3.gb` (11.45 MB) | `gbars view --feature CDS --gene rpoB --fasta --translate` | **25.1 ms** |
+| `S_cerevisiae_R64.gbff` (33.03 MB, 17 chromosomes) | `gbars view --region NC_001133:10000-15000` | **16.8 ms** |
+| `S_cerevisiae_R64.gbff` (33.03 MB, 17 chromosomes) | `gbars view --feature CDS --gene ACT1 --fasta --translate` | **23.5 ms** |
+
+---
+
+## Run Benchmarks Yourself
+
+From a clone of the repository:
+
+```bash
+# Download public benchmark fixtures
+./scripts/fetch_fixtures.sh
+
+# Build the release binary and Python package, then run the benchmark script
+make build
+uv run python scripts/benchmark.py
+```
+
+The benchmark script compares `gbars` against `gzip -6`, `xz -9`, and (if the optional `zstandard` package is installed) `zstd -19`.

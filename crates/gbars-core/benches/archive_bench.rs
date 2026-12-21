@@ -48,11 +48,7 @@ fn bench_gbars(c: &mut Criterion) {
         })
     });
     c.bench_function("query_gene_S", |b| {
-        let q = QueryFilter {
-            feature_key: Some("CDS".into()),
-            gene: Some("S".into()),
-            ..Default::default()
-        };
+        let q = QueryFilter::new().with_feature_key("CDS").with_gene("S");
         b.iter(|| arch.query(black_box(&q)).unwrap())
     });
 }

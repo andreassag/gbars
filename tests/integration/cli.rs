@@ -718,6 +718,171 @@ fn cli_default_output_and_keep_behavior() {
 }
 
 #[test]
+fn cli_m2_region_exports_json_merge_append_repack_and_uniprot() {
+    let dir = tempdir().unwrap();
+    let f1 = repo_root().join("tests/fixtures/NC_045512.2.gb");
+    let f2 = repo_root().join("tests/fixtures/edge/uniprot.dat");
+    let gbp1 = dir.path().join("cov2.gbp");
+    let gbp2 = dir.path().join("uniprot.gbp");
+
+    assert!(
+        Command::new(bin())
+            .args([
+                "compress",
+                f1.to_str().unwrap(),
+                "-k",
+                "--train-dict",
+                "-o",
+                gbp1.to_str().unwrap()
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin())
+            .args([
+                "compress",
+                f2.to_str().unwrap(),
+                "-k",
+                "-o",
+                gbp2.to_str().unwrap()
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Combined --region + --feature + --fasta + --translate
+    let reg_feat = run_gbars(&[
+        "view",
+        gbp1.to_str().unwrap(),
+        "--region",
+        "NC_045512:21500-25500",
+        "--feature",
+        "CDS",
+        "--fasta",
+        "--translate",
+    ]);
+    assert!(reg_feat.status.success());
+    assert!(String::from_utf8_lossy(&reg_feat.stdout).contains("MFVFLVLLPLVSSQ"));
+
+    // Bio-format exports: gff3, gtf, bed, fasta, json, jsonl
+    for (fmt, marker) in [
+        ("gff3", "##gff-version 3"),
+        ("gtf", "gene_id"),
+        ("bed", "NC_045512.2\t"),
+        ("fasta", ">NC_045512.2"),
+        ("json", "\"accession\""),
+        ("jsonl", "\"accession\""),
+    ] {
+        let out = run_gbars(&["view", gbp1.to_str().unwrap(), "--format", fmt]);
+        assert!(out.status.success(), "export failed for {fmt}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(marker),
+            "missing {marker} in {fmt} output"
+        );
+    }
+
+    // --json on info, test, validate
+    assert!(
+        String::from_utf8_lossy(&run_gbars(&["info", gbp1.to_str().unwrap(), "--json"]).stdout)
+            .contains("\"compat_flags\"")
+    );
+    assert!(
+        String::from_utf8_lossy(&run_gbars(&["test", gbp1.to_str().unwrap(), "--json"]).stdout)
+            .contains("\"ok\": true")
+    );
+    assert!(
+        String::from_utf8_lossy(&run_gbars(&["validate", f2.to_str().unwrap(), "--json"]).stdout)
+            .starts_with('[')
+    );
+
+    // merge, append, repack
+    let merged = dir.path().join("merged.gbp");
+    assert!(
+        Command::new(bin())
+            .args([
+                "merge",
+                gbp1.to_str().unwrap(),
+                gbp2.to_str().unwrap(),
+                "-o",
+                merged.to_str().unwrap()
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        run_gbars(&["test", merged.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    let repacked = dir.path().join("repacked.gbp");
+    assert!(
+        Command::new(bin())
+            .args([
+                "repack",
+                merged.to_str().unwrap(),
+                "-o",
+                repacked.to_str().unwrap(),
+                "-l",
+                "3"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        run_gbars(&["test", repacked.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    let f3 = repo_root().join("tests/fixtures/MN908947.3.embl");
+    assert!(
+        Command::new(bin())
+            .args(["append", repacked.to_str().unwrap(), f3.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        run_gbars(&["test", repacked.to_str().unwrap()])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn cli_external_subcommand_plugin_dispatch() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let plugin = dir.path().join("gbars-hello");
+        std::fs::write(&plugin, "#!/bin/sh\necho \"hello-plugin:$*\"\n").unwrap();
+        let mut perms = std::fs::metadata(&plugin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&plugin, perms).unwrap();
+
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{old_path}", dir.path().display());
+        let out = Command::new(bin())
+            .args(["hello", "--arg", "123"])
+            .env("PATH", new_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "hello-plugin:--arg 123"
+        );
+    }
+}
+
+#[test]
 fn cli_help_version_and_arg_errors() {
     for flag in ["--help", "-h"] {
         let out = run_gbars(&[flag]);
@@ -778,15 +943,6 @@ fn cli_help_version_and_arg_errors() {
         &["compress", "missing.gb", "-l", "0"],
         &["compress", "missing.gb", "--level", "23"],
         &["compress", "missing.gb", "-l", "--", "-1"],
-        &["view", "missing.gbp", "--region", "A:1-2", "--fasta"],
-        &[
-            "view",
-            "missing.gbp",
-            "--region",
-            "A:1-2",
-            "--features-only",
-        ],
-        &["view", "missing.gbp", "--region", "A:1-2", "--gene", "S"],
         &[
             "view",
             "missing.gbp",

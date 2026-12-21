@@ -1,18 +1,20 @@
 use gbars_core::container::DEFAULT_ZSTD_LEVEL;
 use gbars_core::container::index::IndexMode;
+use gbars_core::container::ops::{append_to_archive, merge_archives, repack_archive};
 use gbars_core::container::reader::Archive;
-use gbars_core::container::writer::{CompressOptions, compress_files, write_file_atomic};
+use gbars_core::container::writer::{ArchiveWriter, CompressOptions, temp_sibling_path};
 use gbars_core::error::GbarsError;
-use gbars_core::format::convert::convert_record;
-use gbars_core::format::location::Strand;
+use gbars_core::format::convert::{ExporterRegistry, convert_record};
+use gbars_core::format::export::{export_bed, export_fasta, export_gff3, export_gtf, export_json};
+use gbars_core::format::location::{Location, Strand};
 use gbars_core::format::slice::slice_record;
 use gbars_core::format::validate::{Severity, validate_bytes};
 use gbars_core::format::{Feature, Record};
 use gbars_core::io::FlatFileFormat;
-use gbars_core::query::QueryFilter;
+use gbars_core::query::{QualifierMatch, QueryFilter};
 use pyo3::exceptions::{PyIOError, PyKeyError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,6 +103,44 @@ impl PyFeature {
             Strand::Plus => 1,
             Strand::Minus => -1,
             Strand::Mixed => 0,
+        }
+    }
+
+    #[getter]
+    fn parts(&self) -> Vec<(u64, u64, i8, bool, bool)> {
+        self.inner
+            .location
+            .coding_parts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(s, e, minus, sf, ef)| (s, e, if minus { -1 } else { 1 }, sf, ef))
+            .collect()
+    }
+
+    #[getter]
+    fn location_operator(&self) -> &str {
+        fn has_order(loc: &Location) -> bool {
+            match loc {
+                Location::Order(_) => true,
+                Location::Complement(inner) => has_order(inner),
+                Location::Join(parts) => parts.iter().any(has_order),
+                _ => false,
+            }
+        }
+        fn has_join(loc: &Location) -> bool {
+            match loc {
+                Location::Join(_) => true,
+                Location::Complement(inner) => has_join(inner),
+                Location::Order(parts) => parts.iter().any(has_join),
+                _ => false,
+            }
+        }
+        if has_order(&self.inner.location) {
+            "order"
+        } else if has_join(&self.inner.location) {
+            "join"
+        } else {
+            "simple"
         }
     }
 
@@ -241,6 +281,53 @@ impl PyRecord {
     }
 
     #[getter]
+    fn sequence_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let bytes = self
+            .inner
+            .sequence
+            .as_ref()
+            .map(|s| s.residues.as_slice())
+            .unwrap_or(&[]);
+        PyBytes::new(py, bytes)
+    }
+
+    fn header_annotations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("molecule_type", self.molecule_type())?;
+        d.set_item("topology", self.topology())?;
+        if let Some(l) = self.inner.header.locus() {
+            if !l.date.is_empty() {
+                d.set_item("date", l.date)?;
+            }
+            if !l.division.is_empty() {
+                d.set_item("data_file_division", l.division)?;
+            }
+        } else if let Some(id) = self.inner.header.embl_id()
+            && !id.division.is_empty()
+        {
+            d.set_item("data_file_division", id.division)?;
+        }
+        let accs = self.inner.header.accessions();
+        if !accs.is_empty() {
+            d.set_item("accessions", accs)?;
+        }
+        if let Some(v) = self.inner.header.version()
+            && let Some((_, sv)) = v.split_once('.')
+            && let Ok(num) = sv.parse::<u64>()
+        {
+            d.set_item("sequence_version", num)?;
+        }
+        if let Some(org) = self.inner.header.organism() {
+            d.set_item("organism", org)?;
+        }
+        let tax = self.inner.header.taxonomy();
+        if !tax.is_empty() {
+            d.set_item("taxonomy", tax)?;
+        }
+        Ok(d)
+    }
+
+    #[getter]
     fn features(&self) -> Vec<PyFeature> {
         self.inner
             .features
@@ -272,6 +359,54 @@ impl PyRecord {
             converted.write_canonical(FlatFileFormat::Embl, &mut buf);
         }
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn to_gff3(&self) -> String {
+        export_gff3(&self.inner)
+    }
+
+    fn to_gtf(&self) -> String {
+        export_gtf(&self.inner)
+    }
+
+    fn to_bed(&self) -> String {
+        export_bed(&self.inner)
+    }
+
+    fn to_fasta(&self) -> String {
+        export_fasta(&self.inner)
+    }
+
+    #[pyo3(signature = (pretty=false))]
+    fn to_json(&self, pretty: bool) -> String {
+        export_json(&self.inner, pretty)
+    }
+
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let json_mod = py.import("json")?;
+        let s = export_json(&self.inner, false);
+        let obj = json_mod.call_method1("loads", (s,))?;
+        Ok(obj.unbind())
+    }
+
+    fn export_format(&self, fmt: &str) -> PyResult<String> {
+        let reg = ExporterRegistry::with_defaults();
+        let mut out = Vec::new();
+        reg.export(fmt, &self.inner, &mut out).map_err(to_py_err)?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn export(slf: PyRef<'_, Self>, py: Python<'_>, fmt: &str) -> PyResult<String> {
+        let reg = ExporterRegistry::with_defaults();
+        let mut out = Vec::new();
+        match reg.export(fmt, &slf.inner, &mut out) {
+            Ok(_) => Ok(String::from_utf8_lossy(&out).into_owned()),
+            Err(_) => {
+                let plugins = py.import("gbars._plugins")?;
+                let res = plugins.call_method1("export_record", (slf, fmt))?;
+                res.extract()
+            }
+        }
     }
 
     fn slice(&self, start: u64, end: u64) -> PyResult<PyRecord> {
@@ -405,7 +540,7 @@ impl PyArchive {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (accession=None, feature=None, gene=None, locus_tag=None, product=None, qualifiers=None))]
+    #[pyo3(signature = (accession=None, feature=None, gene=None, locus_tag=None, product=None, qualifiers=None, region=None, organism=None, taxonomy=None, qualifier_prefixes=None, qualifier_regexes=None))]
     fn query_features(
         &self,
         py: Python<'_>,
@@ -415,16 +550,37 @@ impl PyArchive {
         locus_tag: Option<String>,
         product: Option<String>,
         qualifiers: Option<Vec<(String, String)>>,
+        region: Option<(u64, u64)>,
+        organism: Option<String>,
+        taxonomy: Option<String>,
+        qualifier_prefixes: Option<Vec<(String, String)>>,
+        qualifier_regexes: Option<Vec<(String, String)>>,
     ) -> PyResult<Vec<PyFeature>> {
         let arch = self.get_archive()?;
-        let filter = QueryFilter {
-            accession,
-            feature_key: feature,
-            gene,
-            locus_tag,
-            product,
-            qualifiers: qualifiers.unwrap_or_default(),
-        };
+        let mut filter = QueryFilter::new();
+        filter.accession = accession;
+        filter.feature_key = feature;
+        filter.gene = gene;
+        filter.locus_tag = locus_tag;
+        filter.product = product;
+        filter.qualifiers = qualifiers.unwrap_or_default();
+        filter.region = region;
+        filter.organism = organism;
+        filter.taxonomy = taxonomy;
+        if let Some(prefs) = qualifier_prefixes {
+            for (k, v) in prefs {
+                filter
+                    .qualifier_patterns
+                    .push((k, QualifierMatch::Prefix(v)));
+            }
+        }
+        if let Some(rexs) = qualifier_regexes {
+            for (k, v) in rexs {
+                filter
+                    .qualifier_patterns
+                    .push((k, QualifierMatch::Regex(v)));
+            }
+        }
         let arch_clone = Arc::clone(&arch);
         let hits = py
             .detach(move || arch_clone.query(&filter))
@@ -455,6 +611,10 @@ impl PyArchive {
         d.set_item("block_count", arch.index.blocks.len())?;
         d.set_item("index_mode", arch.index.index_mode.as_str())?;
         d.set_item("indexed_qualifiers", arch.index.indexed_qualifiers.clone())?;
+        d.set_item("compat_flags", arch.compat_flags)?;
+        d.set_item("incompat_flags", arch.incompat_flags)?;
+        let ext_ids: Vec<u16> = arch.extension_sections().iter().map(|e| e.id).collect();
+        d.set_item("extension_section_ids", ext_ids)?;
         let fb = PyDict::new(py);
         fb.set_item("features", arch.manifest.fallbacks.feature_fallbacks)?;
         fb.set_item("sequence", arch.manifest.fallbacks.sequence_fallbacks)?;
@@ -466,6 +626,26 @@ impl PyArchive {
     fn verify(&self, py: Python<'_>, threads: usize) -> PyResult<()> {
         let arch = self.get_archive()?;
         py.detach(move || arch.verify(threads)).map_err(to_py_err)
+    }
+
+    fn extension_sections<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let arch = self.get_archive()?;
+        let mut out = Vec::new();
+        for e in arch.extension_sections() {
+            let d = PyDict::new(py);
+            d.set_item("id", e.id)?;
+            d.set_item("comp_len", e.comp_len)?;
+            d.set_item("raw_len", e.raw_len)?;
+            d.set_item("flags", e.flags)?;
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    fn read_extension_section(&self, py: Python<'_>, section_id: u16) -> PyResult<Option<Vec<u8>>> {
+        let arch = self.get_archive()?;
+        py.detach(move || arch.read_extension_section(section_id))
+            .map_err(to_py_err)
     }
 }
 
@@ -480,7 +660,8 @@ fn parse_index_mode(mode: &str) -> PyResult<IndexMode> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (inputs, dst, level=DEFAULT_ZSTD_LEVEL, threads=0, index_mode="compact", index_qualifiers=None))]
+#[pyo3(signature = (inputs, dst, level=DEFAULT_ZSTD_LEVEL, threads=0, index_mode="compact", index_qualifiers=None, train_dict=false))]
+#[allow(clippy::too_many_arguments)]
 fn compress_archive(
     py: Python<'_>,
     inputs: Vec<String>,
@@ -489,27 +670,44 @@ fn compress_archive(
     threads: usize,
     index_mode: &str,
     index_qualifiers: Option<Vec<String>>,
+    train_dict: bool,
 ) -> PyResult<()> {
     let mode = parse_index_mode(index_mode)?;
     py.detach(move || {
-        let mut pairs = Vec::with_capacity(inputs.len());
-        for p in &inputs {
-            let data = fs::read(p)?;
-            let name = Path::new(p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.clone());
-            pairs.push((name, data));
+        let opts = CompressOptions::new()
+            .with_level(level)
+            .with_threads(threads)
+            .with_index_mode(mode)
+            .with_index_qualifiers(index_qualifiers.unwrap_or_default())
+            .with_train_dict(train_dict);
+        let dest = Path::new(&dst);
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
-        let opts = CompressOptions {
-            level,
-            threads,
-            index_mode: mode,
-            index_qualifiers: index_qualifiers.unwrap_or_default(),
-        };
-        let (bytes, _) = compress_files(&pairs, &opts).map_err(to_py_err)?;
-        write_file_atomic(Path::new(&dst), &bytes)?;
-        Ok(())
+        let tmp = temp_sibling_path(dest);
+        let res = (|| -> gbars_core::error::Result<()> {
+            let file = fs::File::create(&tmp)?;
+            let bw = std::io::BufWriter::with_capacity(256 * 1024, file);
+            let mut writer = ArchiveWriter::new(bw, opts)?;
+            for p in &inputs {
+                let inp_path = Path::new(p);
+                let name = inp_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.clone());
+                let suf = gbars_core::io::extract_insdc_suffix(&name);
+                writer.add_file_path(inp_path, Some(suf))?;
+            }
+            writer.finish()?;
+            fs::rename(&tmp, dest)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res.map_err(to_py_err)
     })
 }
 
@@ -535,6 +733,7 @@ fn validate_file(path: &str) -> PyResult<Vec<PyDiagnostic>> {
             severity: match d.severity {
                 Severity::Error => "error".into(),
                 Severity::Warning => "warning".into(),
+                _ => "unknown".into(),
             },
             rule_id: d.rule_id.to_string(),
             message: d.message,
@@ -544,13 +743,78 @@ fn validate_file(path: &str) -> PyResult<Vec<PyDiagnostic>> {
 }
 
 #[pyfunction]
-fn _zstd_compress(data: &[u8], level: i32) -> PyResult<Vec<u8>> {
-    gbars_core::zstd_compress_bytes(data, level).map_err(to_py_err)
+#[pyo3(signature = (srcs, dst, level=DEFAULT_ZSTD_LEVEL, threads=0, index_mode="compact"))]
+fn merge_archive_py(
+    py: Python<'_>,
+    srcs: Vec<String>,
+    dst: String,
+    level: i32,
+    threads: usize,
+    index_mode: &str,
+) -> PyResult<()> {
+    let mode = parse_index_mode(index_mode)?;
+    py.detach(move || {
+        let opts = CompressOptions::new()
+            .with_level(level)
+            .with_threads(threads)
+            .with_index_mode(mode);
+        let paths: Vec<PathBuf> = srcs.iter().map(PathBuf::from).collect();
+        let refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+        merge_archives(&refs, Path::new(&dst), &opts)
+            .map(|_| ())
+            .map_err(to_py_err)
+    })
 }
 
 #[pyfunction]
-fn _zstd_decompress(data: &[u8], raw_len: usize) -> PyResult<Vec<u8>> {
-    gbars_core::zstd_decompress_bytes(data, raw_len).map_err(to_py_err)
+#[pyo3(signature = (archive, new_inputs, dst=None, level=DEFAULT_ZSTD_LEVEL, threads=0))]
+fn append_archive_py(
+    py: Python<'_>,
+    archive: String,
+    new_inputs: Vec<String>,
+    dst: Option<String>,
+    level: i32,
+    threads: usize,
+) -> PyResult<()> {
+    py.detach(move || {
+        let opts = CompressOptions::new()
+            .with_level(level)
+            .with_threads(threads);
+        let arch_path = PathBuf::from(&archive);
+        let out_path = dst.map(PathBuf::from).unwrap_or_else(|| arch_path.clone());
+        let paths: Vec<PathBuf> = new_inputs.iter().map(PathBuf::from).collect();
+        let pairs: Vec<(&Path, Option<String>)> =
+            paths.iter().map(|p| (p.as_path(), None)).collect();
+        append_to_archive(&arch_path, &pairs, &out_path, &opts)
+            .map(|_| ())
+            .map_err(to_py_err)
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (src, dst=None, level=DEFAULT_ZSTD_LEVEL, threads=0, index_mode="compact", train_dict=false))]
+fn repack_archive_py(
+    py: Python<'_>,
+    src: String,
+    dst: Option<String>,
+    level: i32,
+    threads: usize,
+    index_mode: &str,
+    train_dict: bool,
+) -> PyResult<()> {
+    let mode = parse_index_mode(index_mode)?;
+    py.detach(move || {
+        let opts = CompressOptions::new()
+            .with_level(level)
+            .with_threads(threads)
+            .with_index_mode(mode)
+            .with_train_dict(train_dict);
+        let src_path = PathBuf::from(&src);
+        let out_path = dst.map(PathBuf::from).unwrap_or_else(|| src_path.clone());
+        repack_archive(&src_path, &out_path, &opts)
+            .map(|_| ())
+            .map_err(to_py_err)
+    })
 }
 
 #[pymodule]
@@ -564,7 +828,8 @@ fn _gbars(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compress_archive, m)?)?;
     m.add_function(wrap_pyfunction!(decompress_archive, m)?)?;
     m.add_function(wrap_pyfunction!(validate_file, m)?)?;
-    m.add_function(wrap_pyfunction!(_zstd_compress, m)?)?;
-    m.add_function(wrap_pyfunction!(_zstd_decompress, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_archive_py, m)?)?;
+    m.add_function(wrap_pyfunction!(append_archive_py, m)?)?;
+    m.add_function(wrap_pyfunction!(repack_archive_py, m)?)?;
     Ok(())
 }

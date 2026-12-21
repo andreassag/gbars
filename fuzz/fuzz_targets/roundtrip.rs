@@ -7,10 +7,7 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     if let Ok((gbp, _)) = compress_files(
         &[("fuzz.gb".to_string(), data.to_vec())],
-        &CompressOptions {
-            level: 3,
-            ..Default::default()
-        },
+        &CompressOptions::new().with_level(3),
     ) {
         let arch = Archive::from_bytes(gbp).expect("valid archive");
         let out = arch.decompress_file(0).expect("decompress");

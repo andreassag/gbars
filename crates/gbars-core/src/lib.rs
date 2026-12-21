@@ -96,6 +96,7 @@ mod tests {
             "tests/fixtures/edge/odd_padding.gb",
             "tests/fixtures/edge/preamble.gb",
             "tests/fixtures/edge/protein.gp",
+            "tests/fixtures/edge/uniprot.dat",
             "tests/fixtures/edge/NC_045512.2.gb.gz",
         ];
         for rel in small {
@@ -143,6 +144,7 @@ mod tests {
             "tests/fixtures/edge/odd_padding.gb",
             "tests/fixtures/edge/preamble.gb",
             "tests/fixtures/edge/protein.gp",
+            "tests/fixtures/edge/uniprot.dat",
             "tests/fixtures/edge/NC_045512.2.gb.gz",
         ];
 

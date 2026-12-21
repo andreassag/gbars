@@ -46,6 +46,7 @@ impl ArchiveManifest {
             out.push(match f.format {
                 FlatFileFormat::GenBank => 0,
                 FlatFileFormat::Embl => 1,
+                FlatFileFormat::UniProt => 2,
             });
             let flags = (f.was_gzip as u8) | ((f.crlf as u8) << 1);
             out.push(flags);
@@ -84,6 +85,7 @@ impl ArchiveManifest {
             let format = match data[pos] {
                 0 => FlatFileFormat::GenBank,
                 1 => FlatFileFormat::Embl,
+                2 => FlatFileFormat::UniProt,
                 other => {
                     return Err(GbarsError::InvalidArchive(format!(
                         "invalid file format {other}"
