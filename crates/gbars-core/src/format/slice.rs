@@ -1,5 +1,5 @@
 use crate::error::{GbarsError, Result};
-use crate::format::embl::count_bases;
+use crate::format::embl::{count_bases, format_sq_header};
 use crate::format::header::{Header, HeaderField};
 use crate::format::location::Location;
 use crate::format::qualifier::Qualifier;
@@ -10,18 +10,24 @@ use crate::io::FlatFileFormat;
 /// Slice a `Record` to the 1-based inclusive range `[start, end]`.
 /// Supports circular origin wrap-around when `start > end` and the record topology is `circular`.
 pub fn slice_record(rec: &Record, start: u64, end: u64) -> Result<Record> {
+    slice_record_with_residues(rec, start, end, None)
+}
+
+/// Slice a `Record` to `[start, end]`, optionally supplying already-sliced residues
+/// (used for external `SeqChunk` records so the full chromosome is never materialized).
+pub fn slice_record_with_residues(
+    rec: &Record,
+    start: u64,
+    end: u64,
+    pre_sliced_residues: Option<Vec<u8>>,
+) -> Result<Record> {
     let total_len = rec.sequence_len();
     if start == 0 || end == 0 {
         return Err(GbarsError::Format(
             "slice coordinates must be 1-based (>= 1)".into(),
         ));
     }
-    let is_circular = rec
-        .header
-        .locus()
-        .map(|l| l.topology == "circular")
-        .or_else(|| rec.header.embl_id().map(|id| id.topology == "circular"))
-        .unwrap_or(false);
+    let is_circular = rec.is_circular();
 
     if start > end && !is_circular {
         return Err(GbarsError::Format(format!(
@@ -47,37 +53,41 @@ pub fn slice_record(rec: &Record, start: u64, end: u64) -> Result<Record> {
     };
 
     // Slice sequence
-    let new_seq = rec.sequence.as_ref().map(|seq| {
-        let mut residues = Vec::with_capacity(slice_len as usize);
-        for &(s, e, _) in &segments_spec {
-            let si = (s as usize).saturating_sub(1);
-            let ei = (e as usize).min(seq.residues.len());
-            if si < ei {
-                residues.extend_from_slice(&seq.residues[si..ei]);
-            }
-        }
+    let new_seq = if let Some(residues) = pre_sliced_residues {
         let header_line = match rec.format {
             FlatFileFormat::GenBank => b"ORIGIN      ".to_vec(),
-            FlatFileFormat::Embl => {
-                let (a, c, g, t, o) = count_bases(&residues);
-                format!(
-                    "SQ   Sequence {} BP; {} A; {} C; {} G; {} T; {} other;",
-                    residues.len(),
-                    a,
-                    c,
-                    g,
-                    t,
-                    o
-                )
-                .into_bytes()
+            FlatFileFormat::Embl | FlatFileFormat::UniProt => {
+                format_sq_header(&residues).into_bytes()
             }
         };
-        Sequence {
+        Some(Sequence {
             header_line,
             residues,
             body_fallback: None,
-        }
-    });
+        })
+    } else {
+        rec.sequence.as_ref().map(|seq| {
+            let mut residues = Vec::with_capacity(slice_len as usize);
+            for &(s, e, _) in &segments_spec {
+                let si = (s as usize).saturating_sub(1);
+                let ei = (e as usize).min(seq.residues.len());
+                if si < ei {
+                    residues.extend_from_slice(&seq.residues[si..ei]);
+                }
+            }
+            let header_line = match rec.format {
+                FlatFileFormat::GenBank => b"ORIGIN      ".to_vec(),
+                FlatFileFormat::Embl | FlatFileFormat::UniProt => {
+                    format_sq_header(&residues).into_bytes()
+                }
+            };
+            Sequence {
+                header_line,
+                residues,
+                body_fallback: None,
+            }
+        })
+    };
 
     // Slice features
     let mut new_features = Vec::new();
@@ -99,7 +109,6 @@ pub fn slice_record(rec: &Record, start: u64, end: u64) -> Result<Record> {
                 location: new_loc,
                 location_raw: WrappedSegments::from_single(loc_str.into_bytes(), false),
                 qualifiers: quals,
-                raw_fallback: None,
             });
             continue;
         }
@@ -162,7 +171,6 @@ pub fn slice_record(rec: &Record, start: u64, end: u64) -> Result<Record> {
             location: final_loc,
             location_raw,
             qualifiers: quals,
-            raw_fallback: None,
         });
     }
 
@@ -236,7 +244,7 @@ pub fn slice_record(rec: &Record, start: u64, end: u64) -> Result<Record> {
                     raw_lines: vec![line.into_bytes()],
                 });
             }
-            FlatFileFormat::Embl => {
+            FlatFileFormat::Embl | FlatFileFormat::UniProt => {
                 let line = format!("CC   {comment_text}");
                 new_fields.push(HeaderField {
                     keyword: "CC".into(),
@@ -286,6 +294,7 @@ pub fn slice_record(rec: &Record, start: u64, end: u64) -> Result<Record> {
             b"FH   Key             Location/Qualifiers".to_vec(),
             b"FH".to_vec(),
         ],
+        FlatFileFormat::UniProt => Vec::new(),
     };
 
     Ok(Record {

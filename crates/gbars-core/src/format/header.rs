@@ -25,6 +25,13 @@ pub struct LocusInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniProtIdInfo {
+    pub entry_name: String,
+    pub status: String,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmblIdInfo {
     pub accession: String,
     pub sv: String,         // e.g. "SV 3" or "3"
@@ -34,19 +41,6 @@ pub struct EmblIdInfo {
     pub division: String,   // e.g. "PRO", "VRL", "HUM"
     pub length: u64,
     pub unit: String, // "BP." / "BP" / "AA"
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReferenceInfo {
-    pub number: String,
-    pub bases: Option<String>,
-    pub authors: Option<String>,
-    pub consortium: Option<String>,
-    pub title: Option<String>,
-    pub journal: Option<String>,
-    pub pubmed: Option<String>,
-    pub doi: Option<String>,
-    pub remark: Option<String>,
 }
 
 impl Header {
@@ -62,9 +56,45 @@ impl Header {
         parse_locus(val)
     }
 
+    pub fn topology(&self) -> String {
+        self.locus()
+            .map(|l| l.topology)
+            .or_else(|| self.embl_id().map(|id| id.topology))
+            .unwrap_or_else(|| "linear".into())
+    }
+
+    pub fn is_circular(&self) -> bool {
+        self.locus()
+            .map(|l| l.topology == "circular")
+            .or_else(|| self.embl_id().map(|id| id.topology == "circular"))
+            .unwrap_or(false)
+    }
+
     pub fn embl_id(&self) -> Option<EmblIdInfo> {
         let val = self.first_value("ID")?;
+        if val.trim_end().ends_with("AA.") {
+            return None;
+        }
         parse_embl_id(val)
+    }
+
+    pub fn uniprot_id(&self) -> Option<UniProtIdInfo> {
+        let val = self.first_value("ID")?;
+        let trimmed = val.trim();
+        if !trimmed.ends_with("AA.") {
+            return None;
+        }
+        let parts: Vec<&str> = trimmed.split(';').map(|s| s.trim()).collect();
+        let first_tokens: Vec<&str> = parts.first()?.split_whitespace().collect();
+        let entry_name = first_tokens.first()?.to_string();
+        let status = first_tokens.get(1).copied().unwrap_or("").to_string();
+        let len_tok = parts.get(1)?.split_whitespace().next()?;
+        let length = len_tok.parse::<u64>().ok()?;
+        Some(UniProtIdInfo {
+            entry_name,
+            status,
+            length,
+        })
     }
 
     pub fn accessions(&self) -> Vec<String> {
@@ -92,6 +122,7 @@ impl Header {
         self.accessions().into_iter().next().or_else(|| {
             self.embl_id()
                 .map(|id| id.accession)
+                .or_else(|| self.uniprot_id().map(|u| u.entry_name))
                 .or_else(|| self.locus().map(|l| l.name))
         })
     }

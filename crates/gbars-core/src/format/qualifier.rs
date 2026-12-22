@@ -12,28 +12,10 @@ pub struct Qualifier {
 }
 
 impl Qualifier {
-    pub fn new_quoted(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            value: Some(value.into()),
-            quoted: true,
-            raw_segments: None,
-        }
-    }
-
     pub fn new_unquoted(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             value: Some(value.into()),
-            quoted: false,
-            raw_segments: None,
-        }
-    }
-
-    pub fn new_flag(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            value: None,
             quoted: false,
             raw_segments: None,
         }
@@ -114,6 +96,23 @@ impl Qualifier {
     }
 }
 
+pub const GENPEPT_FEATURE_KEYS: &[&str] = &[
+    "Bond",
+    "Het",
+    "MatPeptide",
+    "Preprotein",
+    "Proprotein",
+    "Protein",
+    "Region",
+    "SecStr",
+    "SigPeptide",
+    "Site",
+];
+
+pub fn is_known_genpept_feature_key(key: &str) -> bool {
+    GENPEPT_FEATURE_KEYS.binary_search(&key).is_ok()
+}
+
 pub fn is_no_space_qualifier(name: &str) -> bool {
     matches!(
         name,
@@ -144,32 +143,38 @@ pub fn unescape_quotes(bytes: &[u8]) -> String {
     }
 }
 
-/// INSDC Feature Table Definition v11.4 (§7.2) feature keys.
+/// INSDC Feature Table Definition v11.4 (§7.2) feature keys, sorted in strict ASCII byte order.
 pub const INSDC_FEATURE_KEYS: &[&str] = &[
-    "assembly_gap",
-    "C_region",
+    "3'UTR",
+    "5'UTR",
     "CDS",
-    "centromere",
+    "C_region",
     "D-loop",
     "D_segment",
+    "J_segment",
+    "N_region",
+    "STS",
+    "S_region",
+    "V_region",
+    "V_segment",
+    "assembly_gap",
+    "centromere",
     "exon",
     "gap",
     "gene",
     "iDNA",
     "intron",
-    "J_segment",
+    "mRNA",
     "mat_peptide",
+    "misc_RNA",
     "misc_binding",
     "misc_difference",
     "misc_feature",
     "misc_recomb",
-    "misc_RNA",
     "misc_structure",
     "mobile_element",
     "modified_base",
-    "mRNA",
     "ncRNA",
-    "N_region",
     "old_sequence",
     "operon",
     "oriT",
@@ -179,25 +184,19 @@ pub const INSDC_FEATURE_KEYS: &[&str] = &[
     "primer_bind",
     "propeptide",
     "protein_bind",
-    "regulatory",
-    "repeat_region",
-    "rep_origin",
     "rRNA",
-    "S_region",
+    "regulatory",
+    "rep_origin",
+    "repeat_region",
     "sig_peptide",
     "source",
     "stem_loop",
-    "STS",
+    "tRNA",
     "telomere",
     "tmRNA",
     "transit_peptide",
-    "tRNA",
     "unsure",
-    "V_region",
-    "V_segment",
     "variation",
-    "3'UTR",
-    "5'UTR",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,8 +206,12 @@ pub enum QualifierValueKind {
     NoValue,
 }
 
-/// INSDC Feature Table Definition v11.4 (§7.3) qualifiers and their value forms.
+/// INSDC Feature Table Definition v11.4 (§7.3) qualifiers and their value forms,
+/// sorted in strict ASCII byte order.
 pub const INSDC_QUALIFIERS: &[(&str, QualifierValueKind)] = &[
+    ("EC_number", QualifierValueKind::QuotedText),
+    ("PCR_conditions", QualifierValueKind::QuotedText),
+    ("PCR_primers", QualifierValueKind::QuotedText),
     ("allele", QualifierValueKind::QuotedText),
     ("altitude", QualifierValueKind::QuotedText),
     ("anticodon", QualifierValueKind::Unquoted),
@@ -231,7 +234,6 @@ pub const INSDC_QUALIFIERS: &[(&str, QualifierValueKind)] = &[
     ("db_xref", QualifierValueKind::QuotedText),
     ("dev_stage", QualifierValueKind::QuotedText),
     ("direction", QualifierValueKind::Unquoted),
-    ("EC_number", QualifierValueKind::QuotedText),
     ("ecotype", QualifierValueKind::QuotedText),
     ("environmental_sample", QualifierValueKind::NoValue),
     ("estimated_length", QualifierValueKind::Unquoted),
@@ -270,8 +272,6 @@ pub const INSDC_QUALIFIERS: &[(&str, QualifierValueKind)] = &[
     ("organelle", QualifierValueKind::QuotedText),
     ("organism", QualifierValueKind::QuotedText),
     ("partial", QualifierValueKind::NoValue),
-    ("PCR_conditions", QualifierValueKind::QuotedText),
-    ("PCR_primers", QualifierValueKind::QuotedText),
     ("phenotype", QualifierValueKind::QuotedText),
     ("plasmid", QualifierValueKind::QuotedText),
     ("pop_variant", QualifierValueKind::QuotedText),
@@ -315,17 +315,32 @@ pub const INSDC_QUALIFIERS: &[(&str, QualifierValueKind)] = &[
 
 pub fn lookup_qualifier_kind(name: &str) -> Option<QualifierValueKind> {
     INSDC_QUALIFIERS
-        .binary_search_by(|(k, _)| k.cmp(&name))
+        .binary_search_by_key(&name, |(k, _)| *k)
         .ok()
         .map(|i| INSDC_QUALIFIERS[i].1)
-        .or_else(|| {
-            INSDC_QUALIFIERS
-                .iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| *v)
-        })
 }
 
 pub fn is_known_feature_key(key: &str) -> bool {
-    INSDC_FEATURE_KEYS.contains(&key)
+    INSDC_FEATURE_KEYS.binary_search(&key).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insdc_tables_are_strictly_sorted_ascii() {
+        assert!(INSDC_FEATURE_KEYS.windows(2).all(|w| w[0] < w[1]));
+        assert!(INSDC_QUALIFIERS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(
+            lookup_qualifier_kind("EC_number"),
+            Some(QualifierValueKind::QuotedText)
+        );
+        assert_eq!(
+            lookup_qualifier_kind("pseudo"),
+            Some(QualifierValueKind::NoValue)
+        );
+        assert!(is_known_feature_key("CDS"));
+        assert!(is_known_feature_key("5'UTR"));
+    }
 }

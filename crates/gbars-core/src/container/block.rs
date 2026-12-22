@@ -1,5 +1,5 @@
 use crate::codec::varint::{read_uvarint, write_uvarint};
-use crate::container::{BlockKind, GBLK_MAGIC, StreamCodec, StreamId};
+use crate::container::{BlockKind, GBLK_MAGIC, StreamCodec, StreamId, incompat_flags};
 use crate::error::{GbarsError, Result};
 use std::collections::HashMap;
 
@@ -11,13 +11,19 @@ pub struct RawBlock {
 
 #[derive(Debug, Clone)]
 pub struct CompressedBlock {
-    pub kind: BlockKind,
-    pub raw_xxh3_64: u64,
     pub encoded_bytes: Vec<u8>,
     pub stream_sizes: Vec<(StreamId, usize, usize)>, // (id, raw_len, comp_len)
 }
 
 pub fn compress_block(block: &RawBlock, level: i32) -> Result<CompressedBlock> {
+    compress_block_with_dict(block, level, None)
+}
+
+pub fn compress_block_with_dict(
+    block: &RawBlock,
+    level: i32,
+    dict: Option<&[u8]>,
+) -> Result<CompressedBlock> {
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     let mut comp_streams = Vec::with_capacity(block.streams.len());
     let mut stream_sizes = Vec::with_capacity(block.streams.len());
@@ -28,15 +34,24 @@ pub fn compress_block(block: &RawBlock, level: i32) -> Result<CompressedBlock> {
         }
         hasher.update(&[*sid as u8]);
         hasher.update(raw);
+        let stream_xxh3_32 = xxhash_rust::xxh3::xxh3_64(raw) as u32;
         let compressed = zstd::bulk::compress(raw, level)
             .map_err(|e| GbarsError::InvalidArchive(format!("zstd compress failed: {e}")))?;
-        let (codec, payload) = if compressed.len() < raw.len() {
+        let mut best = if compressed.len() < raw.len() {
             (StreamCodec::Zstd, compressed)
         } else {
             (StreamCodec::Raw, raw.clone())
         };
+        if let Some(d) = dict
+            && let Ok(mut comp) = zstd::bulk::Compressor::with_dictionary(level, d)
+            && let Ok(dict_comp) = comp.compress(raw)
+            && dict_comp.len() < best.1.len()
+        {
+            best = (StreamCodec::ZstdDict, dict_comp);
+        }
+        let (codec, payload) = best;
         stream_sizes.push((*sid, raw.len(), payload.len()));
-        comp_streams.push((*sid, codec, raw.len(), payload));
+        comp_streams.push((*sid, codec, raw.len(), stream_xxh3_32, payload));
     }
 
     let raw_xxh3_64 = hasher.digest();
@@ -46,19 +61,18 @@ pub fn compress_block(block: &RawBlock, level: i32) -> Result<CompressedBlock> {
     out.push(block.kind as u8);
     out.extend_from_slice(&raw_xxh3_64.to_le_bytes());
     write_uvarint(comp_streams.len() as u64, &mut out);
-    for (sid, codec, raw_len, payload) in &comp_streams {
+    for (sid, codec, raw_len, stream_hash, payload) in &comp_streams {
         out.push(*sid as u8);
         out.push(*codec as u8);
         write_uvarint(*raw_len as u64, &mut out);
         write_uvarint(payload.len() as u64, &mut out);
+        out.extend_from_slice(&stream_hash.to_le_bytes());
     }
-    for (_, _, _, payload) in comp_streams {
+    for (_, _, _, _, payload) in comp_streams {
         out.extend_from_slice(&payload);
     }
 
     Ok(CompressedBlock {
-        kind: block.kind,
-        raw_xxh3_64,
         encoded_bytes: out,
         stream_sizes,
     })
@@ -68,6 +82,15 @@ pub fn decompress_block(
     block_bytes: &[u8],
     block_id: usize,
     filter: Option<&[StreamId]>,
+) -> Result<(BlockKind, HashMap<StreamId, Vec<u8>>)> {
+    decompress_block_with_dict(block_bytes, block_id, filter, None)
+}
+
+pub fn decompress_block_with_dict(
+    block_bytes: &[u8],
+    block_id: usize,
+    filter: Option<&[StreamId]>,
+    dict: Option<&[u8]>,
 ) -> Result<(BlockKind, HashMap<StreamId, Vec<u8>>)> {
     if block_bytes.len() < 13 || &block_bytes[..4] != GBLK_MAGIC {
         return Err(GbarsError::InvalidArchive(format!(
@@ -97,19 +120,18 @@ pub fn decompress_block(
         let sid = StreamId::from_u8(block_bytes[pos]).ok_or_else(|| {
             GbarsError::InvalidArchive(format!("unknown stream id {}", block_bytes[pos]))
         })?;
-        let codec = match block_bytes[pos + 1] {
-            0 => StreamCodec::Raw,
-            1 => StreamCodec::Zstd,
-            other => {
-                return Err(GbarsError::InvalidArchive(format!(
-                    "unknown stream codec {other}"
-                )));
-            }
-        };
+        let codec = StreamCodec::from_u8(block_bytes[pos + 1])?;
         pos += 2;
         let raw_len = read_uvarint(block_bytes, &mut pos)? as usize;
         let comp_len = read_uvarint(block_bytes, &mut pos)? as usize;
-        entries.push((sid, codec, raw_len, comp_len));
+        if pos + 4 > block_bytes.len() {
+            return Err(GbarsError::InvalidArchive(
+                "truncated block stream checksum".into(),
+            ));
+        }
+        let stream_xxh3_32 = u32::from_le_bytes(block_bytes[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        entries.push((sid, codec, raw_len, comp_len, stream_xxh3_32));
     }
 
     let mut out = HashMap::with_capacity(stream_count);
@@ -119,7 +141,7 @@ pub fn decompress_block(
         None
     };
 
-    for (sid, codec, raw_len, comp_len) in entries {
+    for (sid, codec, raw_len, comp_len, expected_stream_hash) in entries {
         if pos + comp_len > block_bytes.len() {
             return Err(GbarsError::InvalidArchive("truncated block payload".into()));
         }
@@ -137,7 +159,27 @@ pub fn decompress_block(
                     "zstd decompress failed in block {block_id}: {e}"
                 ))
             })?,
+            StreamCodec::ZstdDict => {
+                let Some(d) = dict else {
+                    return Err(GbarsError::UnsupportedFeature {
+                        flags: incompat_flags::ZSTD_DICT_STREAMS,
+                        detail: "ZSTD_DICT_STREAMS block without ZSTD_DICT section".into(),
+                    });
+                };
+                let mut dec = zstd::bulk::Decompressor::with_dictionary(d).map_err(|e| {
+                    GbarsError::InvalidArchive(format!("zstd dict init failed: {e}"))
+                })?;
+                dec.decompress(slice, raw_len).map_err(|e| {
+                    GbarsError::InvalidArchive(format!(
+                        "zstd dict decompress failed in block {block_id}: {e}"
+                    ))
+                })?
+            }
         };
+        let actual_stream_hash = xxhash_rust::xxh3::xxh3_64(&decoded) as u32;
+        if actual_stream_hash != expected_stream_hash {
+            return Err(GbarsError::BlockChecksumMismatch { block_id });
+        }
         if let Some(h) = hasher.as_mut() {
             h.update(&[sid as u8]);
             h.update(&decoded);

@@ -1,10 +1,15 @@
+use flate2::Compression;
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
 use gbars_core::codec::dna::{
     decode_residues, deserialize_encoded_dna, encode_residues, serialize_encoded_dna,
 };
 use gbars_core::container::reader::Archive;
 use gbars_core::container::writer::{CompressOptions, compress_files};
+use gbars_core::error::GbarsError;
 use gbars_core::format::location::{Fuzzy, Location};
 use proptest::prelude::*;
+use std::io::{Read, Write};
 
 fn arb_simple_location() -> impl Strategy<Value = Location> {
     prop_oneof![
@@ -52,6 +57,53 @@ fn arb_location() -> impl Strategy<Value = Location> {
     })
 }
 
+fn assert_arbitrary_bytes_contract(data: &[u8]) {
+    let opts = CompressOptions::new().with_level(3);
+    if data.starts_with(&[0x1f, 0x8b]) {
+        // Inputs starting with gzip magic (0x1f, 0x8b) are transparently decoded:
+        // valid gzip payloads round-trip to their uncompressed bytes, while invalid
+        // or truncated gzip streams must fail with an I/O error.
+        let mut decoder = MultiGzDecoder::new(data);
+        let mut expected = Vec::new();
+        match decoder.read_to_end(&mut expected) {
+            Ok(_) => {
+                let (gbp, manifest) =
+                    compress_files(&[("fuzz.gb".to_string(), data.to_vec())], &opts).unwrap();
+                assert!(manifest.files[0].was_gzip);
+                let arch = Archive::from_bytes(gbp).unwrap();
+                assert_eq!(arch.decompress_file(0).unwrap(), expected);
+            }
+            Err(_) => {
+                let res = compress_files(&[("fuzz.gb".to_string(), data.to_vec())], &opts);
+                assert!(
+                    matches!(res, Err(GbarsError::Io(_))),
+                    "expected Io error for invalid gzip-magic input, got {res:?}"
+                );
+            }
+        }
+        return;
+    }
+
+    let (gbp, manifest) = compress_files(&[("fuzz.gb".to_string(), data.to_vec())], &opts).unwrap();
+    assert!(!manifest.files[0].was_gzip);
+    let arch = Archive::from_bytes(gbp).unwrap();
+    assert_eq!(arch.decompress_file(0).unwrap(), data);
+}
+
+#[test]
+fn arbitrary_bytes_gzip_magic_contract() {
+    // Regression cases from CI #16: truncated and malformed gzip-magic inputs
+    assert_arbitrary_bytes_contract(&[0x1f, 0x8b]);
+    assert_arbitrary_bytes_contract(&[0x1f, 0x8b, 0x00, 0x00]);
+
+    // Valid gzip stream (including CRLF) must transparently decode and round-trip
+    let payload = b"LOCUS       GZTEST\r\n//\r\n";
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(payload).unwrap();
+    let gz = enc.finish().unwrap();
+    assert_arbitrary_bytes_contract(&gz);
+}
+
 proptest! {
     #[test]
     fn prop_location_roundtrip(loc in arb_location()) {
@@ -86,13 +138,7 @@ proptest! {
 
     #[test]
     fn prop_arbitrary_bytes_lossless(data in prop::collection::vec(any::<u8>(), 0..4096)) {
-        let (gbp, _) = compress_files(
-            &[("fuzz.gb".to_string(), data.clone())],
-            &CompressOptions { level: 3, index_qualifiers: vec![] },
-        ).unwrap();
-        let arch = Archive::from_bytes(gbp).unwrap();
-        let out = arch.decompress_file(0).unwrap();
-        prop_assert_eq!(out, data);
+        assert_arbitrary_bytes_contract(&data);
     }
 
     #[test]

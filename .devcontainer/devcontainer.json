@@ -5,9 +5,10 @@
     "ghcr.io/devcontainers/features/rust:1": {},
     "ghcr.io/devcontainers/features/python:1": {},
     "ghcr.io/devcontainers-extra/features/actions-runner:1": {},
-    "ghcr.io/devcontainers-extra/features/mkdocs:2": {}
+    "ghcr.io/devcontainers-extra/features/mkdocs:2": {},
+    "ghcr.io/devcontainers-extra/features/uv:1": {}
 	},
-	"postCreateCommand": "sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pre-commit && pre-commit install",
+	"postCreateCommand": "sudo mkdir -p \"$HOME/.local/bin\" && sudo chown -R \"$(id -u):$(id -g)\" \"$HOME/.local\" && sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pre-commit && pre-commit install",
 	"hostRequirements": {
 		"cpus": 2,
 		"memory": "4gb",

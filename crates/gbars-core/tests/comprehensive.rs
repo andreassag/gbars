@@ -245,10 +245,9 @@ fn custom_index_qualifier_and_unindexed_scan() {
                  \x20                    /EC_number=\"2.7.7.6\"\n\
                  \x20                    /function=\"RNA synthesis\"\n";
     let raw = minimal_gb(seq, extra, "linear");
-    let opts = CompressOptions {
-        level: 3,
-        index_qualifiers: vec!["EC_number".into()],
-    };
+    let opts = CompressOptions::new()
+        .with_level(3)
+        .with_index_qualifiers(vec!["EC_number".into()]);
     let (gbp, _) = compress_files(&[("ec.gb".into(), raw)], &opts).unwrap();
     let arch = Archive::from_bytes(gbp).unwrap();
 
@@ -260,19 +259,427 @@ fn custom_index_qualifier_and_unindexed_scan() {
 
     // Indexed custom qualifier query
     let indexed_hits = arch
-        .query(&QueryFilter {
-            qualifiers: vec![("EC_number".into(), "2.7.7.6".into())],
-            ..Default::default()
-        })
+        .query(&QueryFilter::new().with_qualifier("EC_number", "2.7.7.6"))
         .unwrap();
     assert_eq!(indexed_hits.len(), 1);
 
     // Unindexed qualifier block-scan fallback
     let scan_hits = arch
-        .query(&QueryFilter {
-            qualifiers: vec![("function".into(), "RNA synthesis".into())],
-            ..Default::default()
-        })
+        .query(&QueryFilter::new().with_qualifier("function", "RNA synthesis"))
         .unwrap();
     assert_eq!(scan_hits.len(), 1);
+}
+
+#[test]
+fn query_preserves_tag1_substitution_translation() {
+    // ATG (M) + GGN (G) + TAG (Pyl -> O) + GCT (A) + TGA (Sec -> U) + TAA (*)
+    // Stored /translation="MXOAU" differs at index 1 (G -> X) => tag 1 (Substitutions)
+    let seq = "atggggtaggcttgataa";
+    let extra = "     CDS             1..18\n\
+                 \x20                    /gene=\"subT\"\n\
+                 \x20                    /transl_table=11\n\
+                 \x20                    /transl_except=(pos:7..9,aa:Pyl)\n\
+                 \x20                    /transl_except=(pos:13..15,aa:Sec)\n\
+                 \x20                    /translation=\"MXOAU\"\n";
+    let raw = minimal_gb(seq, extra, "linear");
+    let (gbp, _) = compress_files(
+        &[("sub.gb".into(), raw)],
+        &CompressOptions::new().with_level(3),
+    )
+    .unwrap();
+    let arch = Archive::from_bytes(gbp).unwrap();
+    let hits = arch
+        .query(&QueryFilter::new().with_feature_key("CDS").with_gene("subT"))
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    let tr = hits[0]
+        .feature
+        .qualifiers
+        .iter()
+        .find(|q| q.name == "translation")
+        .and_then(|q| q.value.as_deref());
+    assert_eq!(tr, Some("MXOAU"));
+}
+
+#[test]
+fn external_seqchunk_windowed_fetch_across_boundary() {
+    // 1,100,000 bp circular genome spanning 2 SeqChunk blocks (1M + 100k)
+    let total = 1_100_000usize;
+    let mut seq = vec![b'a'; total];
+    // Place a 12 bp CDS across the 1,000,000 bp boundary: 999,997..1,000,008 -> ATG GCT TGG TAA (MW)
+    let motif = b"atggcttggtaa";
+    seq[999_996..1_000_008].copy_from_slice(motif);
+    let seq_str = std::str::from_utf8(&seq).unwrap();
+    let extra = "     CDS             999997..1000008\n\
+                 \x20                    /gene=\"spanB\"\n\
+                 \x20                    /transl_table=11\n\
+                 \x20                    /translation=\"MAW\"\n";
+    let raw = minimal_gb(seq_str, extra, "circular");
+    let (gbp, manifest) = compress_files(
+        &[("big.gb".into(), raw.clone())],
+        &CompressOptions::new().with_level(1).with_threads(2),
+    )
+    .unwrap();
+    assert_eq!(manifest.fallbacks.feature_fallbacks, 0);
+    assert_eq!(manifest.fallbacks.sequence_fallbacks, 0);
+
+    let arch = Archive::from_bytes(gbp).unwrap();
+    assert_eq!(arch.index.records[0].seq_chunks.len(), 2);
+
+    // Windowed fetch across the 1M chunk boundary
+    let sliced = arch
+        .fetch("TEST0001", Some(999_990), Some(1_000_020))
+        .unwrap();
+    assert_eq!(sliced.sequence_len(), 31);
+    let sres = std::str::from_utf8(&sliced.sequence.as_ref().unwrap().residues).unwrap();
+    assert_eq!(&sres[7..19], "atggcttggtaa");
+    // source feature must be clamped to 1..31
+    let src_feat = sliced.features.iter().find(|f| f.key == "source").unwrap();
+    assert_eq!(src_feat.location.span(), Some((1, 31)));
+
+    // Verify full streaming checksum verification
+    arch.verify(2).unwrap();
+}
+
+#[test]
+fn tlv_extension_sections_flags_and_1rtt_prefetch() {
+    use gbars_core::container::storage::{MemoryReader, RandomAccessReader};
+    use gbars_core::container::writer::ArchiveWriter;
+    use gbars_core::container::{HEADER_SIZE, TRAILER_SIZE, compat_flags, incompat_flags};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReader {
+        inner: MemoryReader,
+        single_reads: AtomicUsize,
+        multi_reads: AtomicUsize,
+    }
+    impl RandomAccessReader for CountingReader {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn read_range(&self, offset: u64, len: u64) -> gbars_core::error::Result<Vec<u8>> {
+            self.single_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_range(offset, len)
+        }
+        fn read_ranges(&self, ranges: &[(u64, u64)]) -> gbars_core::error::Result<Vec<Vec<u8>>> {
+            self.multi_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_ranges(ranges)
+        }
+    }
+
+    let raw = std::fs::read(repo_root().join("tests/fixtures/NC_045512.2.gb")).unwrap();
+    let mut gbp = Vec::new();
+    let mut writer = ArchiveWriter::new(&mut gbp, CompressOptions::new().with_level(3)).unwrap();
+    writer
+        .add_file_reader(
+            "cov2.gb".into(),
+            Some("gb".into()),
+            std::io::Cursor::new(raw.clone()),
+        )
+        .unwrap();
+    writer
+        .add_extension_section(0x8001, b"custom-addon-payload".to_vec(), true)
+        .unwrap();
+    writer.finish().unwrap();
+
+    // 1. Extension section readable & compat_flags set, core decompression unaffected
+    let counter = Arc::new(CountingReader {
+        inner: MemoryReader::new(gbp.clone()),
+        single_reads: AtomicUsize::new(0),
+        multi_reads: AtomicUsize::new(0),
+    });
+    let arch = Archive::from_reader(counter.clone()).unwrap();
+    // <= 64 KB archive opens in exactly 1 read_range call
+    assert_eq!(counter.single_reads.load(Ordering::Relaxed), 1);
+    assert_ne!(arch.compat_flags & compat_flags::HAS_EXTENSIONS, 0);
+    assert_eq!(arch.extension_sections().len(), 1);
+    assert_eq!(
+        arch.read_extension_section(0x8001).unwrap().as_deref(),
+        Some(b"custom-addon-payload".as_slice())
+    );
+    assert_eq!(arch.decompress_file(0).unwrap(), raw);
+
+    // 2. Unknown incompat_flags in header fails fast with UnsupportedFeature
+    let mut bad_incompat = gbp.clone();
+    bad_incompat[12..16].copy_from_slice(&incompat_flags::BLOCK_ENCRYPTION_AEAD.to_le_bytes());
+    let err = Archive::from_bytes(bad_incompat).err().unwrap();
+    assert!(matches!(err, GbarsError::UnsupportedFeature { .. }));
+    assert!(err.to_string().contains("BLOCK_ENCRYPTION_AEAD"));
+
+    // 3. Corrupting SectionDirectory fails checksum
+    let mut bad_dir = gbp.clone();
+    let dir_off = u64::from_le_bytes(
+        bad_dir[bad_dir.len() - TRAILER_SIZE..bad_dir.len() - TRAILER_SIZE + 8]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    bad_dir[dir_off] ^= 0xFF;
+    assert!(Archive::from_bytes(bad_dir).is_err());
+
+    // 4. Verify HEADER_SIZE constant
+    assert_eq!(HEADER_SIZE, 16);
+}
+
+#[test]
+fn extensible_validator_and_exporter_registry() {
+    use gbars_core::format::convert::ExporterRegistry;
+    use gbars_core::format::validate::{Diagnostic, Severity, ValidationRule, Validator};
+
+    struct CustomRule;
+    impl ValidationRule for CustomRule {
+        fn name(&self) -> &str {
+            "custom-test"
+        }
+        fn validate_record(
+            &self,
+            filename: &str,
+            rec_line: usize,
+            _rec: &Record,
+            diags: &mut Vec<Diagnostic>,
+        ) {
+            diags.push(Diagnostic {
+                file: filename.to_string(),
+                line: rec_line,
+                severity: Severity::Warning,
+                rule_id: "CUST01",
+                message: "custom rule triggered".into(),
+                spec_ref: "internal",
+            });
+        }
+    }
+
+    let raw = std::fs::read(repo_root().join("tests/fixtures/NC_045512.2.gb")).unwrap();
+    let mut val = Validator::with_defaults();
+    val.register(Box::new(CustomRule));
+    let diags = val.validate_bytes("cov2.gb", &raw).unwrap();
+    assert!(diags.iter().any(|d| d.rule_id == "CUST01"));
+
+    let rec = Record::parse(&raw, FlatFileFormat::GenBank).unwrap();
+    let reg = ExporterRegistry::with_defaults();
+    assert!(reg.formats().contains(&"genbank"));
+    assert!(reg.formats().contains(&"embl"));
+    let mut out = Vec::new();
+    let _warnings = reg.export("embl", &rec, &mut out).unwrap();
+    assert!(out.starts_with(b"ID   NC_045512;"));
+}
+
+#[cfg(feature = "mmap")]
+#[test]
+fn mmap_archive_open_and_query() {
+    let raw = std::fs::read(repo_root().join("tests/fixtures/NC_045512.2.gb")).unwrap();
+    let (gbp, _) =
+        compress_files(&[("cov2.gb".into(), raw.clone())], &CompressOptions::new()).unwrap();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), &gbp).unwrap();
+    let arch = Archive::open_mmap(tmp.path()).unwrap();
+    assert_eq!(arch.decompress_file(0).unwrap(), raw);
+    let hits = arch
+        .query(&QueryFilter::new().with_feature_key("CDS").with_gene("S"))
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn crlf_preamble_gap_and_mixed_crlf_lf_roundtrip() {
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(b"Preamble line\r\n\r\n");
+    mixed.extend_from_slice(
+        b"LOCUS       REC1                  10 bp    DNA     linear   BCT 01-JAN-2026\r\n",
+    );
+    mixed.extend_from_slice(b"ORIGIN      \r\n");
+    mixed.extend_from_slice(b"        1 acgtacgtac\r\n");
+    mixed.extend_from_slice(b"//\r\n\r\n");
+    mixed.extend_from_slice(
+        b"LOCUS       REC2                  10 bp    DNA     linear   BCT 01-JAN-2026\n",
+    );
+    mixed.extend_from_slice(b"ORIGIN      \n");
+    mixed.extend_from_slice(b"        1 tgcattgcaa\n");
+    mixed.extend_from_slice(b"//\n");
+
+    let (gbp, _) = compress_files(
+        &[("mixed.gb".into(), mixed.clone())],
+        &CompressOptions::new().with_level(3),
+    )
+    .unwrap();
+    let arch = Archive::from_bytes(gbp).unwrap();
+    assert_eq!(arch.decompress_file(0).unwrap(), mixed);
+}
+
+#[test]
+fn filtered_gblk_stream_corruption_detected_by_query() {
+    let raw = std::fs::read(repo_root().join("tests/fixtures/NC_045512.2.gb")).unwrap();
+    let (mut gbp, _) = compress_files(
+        &[("cov2.gb".into(), raw)],
+        &CompressOptions::new().with_level(3),
+    )
+    .unwrap();
+    // Corrupt a byte inside the first GBLK payload (well past the 16-byte header)
+    gbp[60] ^= 0xFF;
+    let arch = Archive::from_bytes(gbp).unwrap();
+    let res = arch.query(&QueryFilter::new().with_feature_key("CDS").with_gene("S"));
+    assert!(res.is_err(), "filtered query must detect stream corruption");
+}
+
+#[test]
+fn large_archive_1rtt_coalesced_prefetch() {
+    use gbars_core::container::storage::{MemoryReader, RandomAccessReader};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReader {
+        inner: MemoryReader,
+        single_reads: AtomicUsize,
+        multi_reads: AtomicUsize,
+    }
+    impl RandomAccessReader for CountingReader {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn read_range(&self, offset: u64, len: u64) -> gbars_core::error::Result<Vec<u8>> {
+            self.single_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_range(offset, len)
+        }
+        fn read_ranges(&self, ranges: &[(u64, u64)]) -> gbars_core::error::Result<Vec<Vec<u8>>> {
+            self.multi_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_ranges(ranges)
+        }
+    }
+
+    let raw = std::fs::read(repo_root().join("tests/fixtures/NC_001133.9.gb")).unwrap();
+    let (gbp, _) = compress_files(
+        &[("yeast_chr1.gb".into(), raw)],
+        &CompressOptions::new().with_level(1),
+    )
+    .unwrap();
+    assert!(
+        gbp.len() > 65_536,
+        "expected archive > 64 KB, got {}",
+        gbp.len()
+    );
+
+    let counter = Arc::new(CountingReader {
+        inner: MemoryReader::new(gbp),
+        single_reads: AtomicUsize::new(0),
+        multi_reads: AtomicUsize::new(0),
+    });
+    let _arch = Archive::from_reader(counter.clone()).unwrap();
+    assert_eq!(counter.multi_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(counter.single_reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn m2_zstd_dict_spatial_index_and_merge_append_repack() {
+    use gbars_core::container::compat_flags;
+    use gbars_core::container::ops::{append_to_archive, merge_archives, repack_archive};
+
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = repo_root().join("tests/fixtures/NC_045512.2.gb");
+    let p2 = repo_root().join("tests/fixtures/edge/uniprot.dat");
+    let p3 = repo_root().join("tests/fixtures/MN908947.3.embl");
+
+    let raw1 = std::fs::read(&p1).unwrap();
+    let raw2 = std::fs::read(&p2).unwrap();
+    let raw3 = std::fs::read(&p3).unwrap();
+
+    // 1. train_dict + SpatialIndex
+    let (gbp1, _) = compress_files(
+        &[("cov2.gb".into(), raw1.clone())],
+        &CompressOptions::new().with_level(3).with_train_dict(true),
+    )
+    .unwrap();
+    let arch1 = Archive::from_bytes(gbp1.clone()).unwrap();
+    assert_ne!(arch1.compat_flags & compat_flags::HAS_SPATIAL_INDEX, 0);
+    assert_eq!(arch1.decompress_file(0).unwrap(), raw1);
+
+    // Region + prefix + regex + organism query
+    let hits = arch1
+        .query(
+            &QueryFilter::new()
+                .with_region(21500, 25500)
+                .with_feature_key("CDS")
+                .with_organism("coronavirus")
+                .with_qualifier_prefix("gene", "S")
+                .with_qualifier_regex("product", "surface.*protein"),
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+
+    // 2. merge_archives, append_to_archive, repack_archive
+    let a1_path = dir.path().join("a1.gbp");
+    let a2_path = dir.path().join("a2.gbp");
+    let merged_path = dir.path().join("merged.gbp");
+    let repacked_path = dir.path().join("repacked.gbp");
+    std::fs::write(&a1_path, &gbp1).unwrap();
+    let (gbp2, _) = compress_files(
+        &[("uniprot.dat".into(), raw2.clone())],
+        &CompressOptions::new().with_level(3),
+    )
+    .unwrap();
+    std::fs::write(&a2_path, &gbp2).unwrap();
+
+    merge_archives(
+        &[a1_path.as_path(), a2_path.as_path()],
+        &merged_path,
+        &CompressOptions::new().with_level(3),
+    )
+    .unwrap();
+    append_to_archive(
+        &merged_path,
+        &[(p3.as_path(), None)],
+        &merged_path,
+        &CompressOptions::new().with_level(3),
+    )
+    .unwrap();
+    repack_archive(
+        &merged_path,
+        &repacked_path,
+        &CompressOptions::new().with_level(3),
+    )
+    .unwrap();
+
+    let final_arch = Archive::open(&repacked_path).unwrap();
+    final_arch.verify(0).unwrap();
+    assert_eq!(final_arch.manifest.files.len(), 3);
+    assert_eq!(final_arch.decompress_file(0).unwrap(), raw1);
+    assert_eq!(final_arch.decompress_file(1).unwrap(), raw2);
+    assert_eq!(final_arch.decompress_file(2).unwrap(), raw3);
+}
+
+#[test]
+fn large_assemblies_streaming_roundtrip() {
+    use gbars_core::container::writer::ArchiveWriter;
+    use std::io::BufWriter;
+
+    let large_dir = repo_root().join("tests/fixtures/large");
+    let candidates = [
+        "GCF_000146045.2_genomic.gbff",
+        "GCF_014389245.2_genomic.gbff",
+        "GCA_014389245.2_genomic.gbff",
+        "GCF_000001405.40_genomic.gbff.gz",
+    ];
+    for name in candidates {
+        let p = large_dir.join(name);
+        if !p.exists() {
+            eprintln!("[skip] {name} not present (run scripts/fetch_fixtures.sh)");
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out_gbp = dir.path().join(format!("{name}.gbp"));
+        {
+            let f = std::fs::File::create(&out_gbp).unwrap();
+            let bw = BufWriter::with_capacity(256 * 1024, f);
+            let mut writer = ArchiveWriter::new(bw, CompressOptions::new().with_level(3)).unwrap();
+            writer.add_file_path(&p, None).unwrap();
+            writer.finish().unwrap();
+        }
+        let arch = Archive::open(&out_gbp).unwrap();
+        arch.verify(0).unwrap();
+        let rec0 = arch.record(0).unwrap();
+        if let Some(acc) = rec0.header.primary_accession() {
+            let end = rec0.sequence_len().clamp(1, 1000);
+            let sliced = arch.fetch(&acc, Some(1), Some(end)).unwrap();
+            assert_eq!(sliced.sequence_len(), end);
+        }
+    }
 }

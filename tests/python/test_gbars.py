@@ -51,7 +51,7 @@ def test_open_fetch_query_and_feature_methods(tmp_path: Path) -> None:
         assert len(arch) == 1
         info = arch.info()
         assert info["record_count"] == 1
-        assert info["fallbacks"] == {"header": 0, "features": 0, "sequence": 0}
+        assert info["fallbacks"] == {"features": 0, "sequence": 0}
 
         recs = list(arch.records())
         assert len(recs) == 1
@@ -178,3 +178,62 @@ def test_validate_and_custom_index_and_errors(
         rec2 = arch2.fetch("NC_045512")
         with pytest.raises(ImportError, match="gbars\\[biopython\\]"):
             rec2.to_biopython()
+
+
+def test_m1_plugins_extensions_and_no_internal_zstd(tmp_path: Path) -> None:
+    from gbars import _gbars  # type: ignore[attr-defined]
+
+    assert not hasattr(_gbars, "_zstd_compress")
+    assert not hasattr(_gbars, "_zstd_decompress")
+    assert isinstance(gbars.list_plugins(), list)
+
+    with pytest.raises(ValueError, match="No gbars plugin installed for URI scheme 's3://'"):
+        gbars.open("s3://bucket/nonexistent.gbp")
+
+    gbp = tmp_path / "cov2.gbp"
+    gbars.compress(FIXTURES / "NC_045512.2.gb", gbp)
+    with gbars.open(gbp) as arch:
+        info = arch.info()
+        assert "compat_flags" in info
+        assert "incompat_flags" in info
+        assert info["extension_section_ids"] == []
+        assert arch.extension_sections() == []
+        assert arch.read_extension_section(0x8001) is None
+
+
+def test_m2_exports_queries_and_merge_append_repack(tmp_path: Path) -> None:
+    gbp1 = tmp_path / "cov2.gbp"
+    gbp2 = tmp_path / "embl.gbp"
+    merged = tmp_path / "merged.gbp"
+    repacked = tmp_path / "repacked.gbp"
+
+    gbars.compress(FIXTURES / "NC_045512.2.gb", gbp1, level=3, train_dict=True)
+    gbars.compress(FIXTURES / "MN908947.3.embl", gbp2, level=3)
+
+    with gbars.open(gbp1) as arch:
+        rec = arch.fetch("NC_045512")
+        assert "##gff-version 3" in rec.to_gff3()
+        assert "gene_id" in rec.to_gtf()
+        assert "NC_045512.2\t" in rec.to_bed()
+        assert rec.to_fasta().startswith(">NC_045512.2")
+        assert '"accession"' in rec.to_json()
+        assert rec.to_dict()["accession"] == "NC_045512"
+        assert "##gff-version 3" in rec.export_format("gff3")
+        assert "##gff-version 3" in rec.export("gff3")
+
+        hits = arch.query(
+            feature="CDS",
+            region=(21500, 25500),
+            organism="coronavirus",
+            qualifier_prefixes={"gene": "S"},
+            qualifier_regexes={"product": "surface.*protein"},
+        )
+        assert len(hits) == 1
+
+    gbars.merge([gbp1, gbp2], merged, level=3)
+    gbars.append(merged, FIXTURES / "edge" / "uniprot.dat", level=3)
+    gbars.repack(merged, repacked, level=3)
+
+    with gbars.open(repacked) as arch_final:
+        arch_final.verify()
+        assert arch_final.info()["file_count"] == 3

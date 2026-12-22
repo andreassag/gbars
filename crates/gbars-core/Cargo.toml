@@ -8,6 +8,10 @@ homepage.workspace = true
 documentation.workspace = true
 description = "Core library for lossless GenBank and EMBL compression and random access"
 
+[features]
+default = []
+mmap = ["dep:memmap2"]
+
 [dependencies]
 zstd.workspace = true
 rayon.workspace = true
@@ -15,6 +19,9 @@ xxhash-rust.workspace = true
 thiserror.workspace = true
 flate2.workspace = true
 memchr.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+memmap2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

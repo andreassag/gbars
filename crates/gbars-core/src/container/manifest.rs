@@ -1,10 +1,11 @@
-use crate::codec::varint::{read_bytes, read_uvarint, write_bytes, write_uvarint};
+use crate::codec::varint::{
+    read_bytes, read_opt_str, read_uvarint, write_bytes, write_opt_str, write_uvarint,
+};
 use crate::error::{GbarsError, Result};
 use crate::io::FlatFileFormat;
 
 #[derive(Debug, Clone, Default)]
 pub struct FallbackCounts {
-    pub header_fallbacks: u64,
     pub feature_fallbacks: u64,
     pub sequence_fallbacks: u64,
     pub total_records: u64,
@@ -13,10 +14,12 @@ pub struct FallbackCounts {
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub filename: String,
+    /// Original extension (without leading dot) for rename-safe restoration on decompress.
+    /// `Some("gbk")` restores `<stem>.gbk`; `Some("")` restores `<stem>`; `None` (stdin) imputes from format.
+    pub suffix: Option<String>,
     pub format: FlatFileFormat,
     pub was_gzip: bool,
     pub crlf: bool,
-    pub no_final_newline: bool,
     pub original_size: u64,
     pub xxh3_128: u128,
     pub preamble: Vec<u8>,
@@ -39,12 +42,13 @@ impl ArchiveManifest {
         write_uvarint(self.files.len() as u64, &mut out);
         for f in &self.files {
             write_bytes(f.filename.as_bytes(), &mut out);
+            write_opt_str(f.suffix.as_deref(), &mut out);
             out.push(match f.format {
                 FlatFileFormat::GenBank => 0,
                 FlatFileFormat::Embl => 1,
+                FlatFileFormat::UniProt => 2,
             });
-            let flags =
-                (f.was_gzip as u8) | ((f.crlf as u8) << 1) | ((f.no_final_newline as u8) << 2);
+            let flags = (f.was_gzip as u8) | ((f.crlf as u8) << 1);
             out.push(flags);
             write_uvarint(f.original_size, &mut out);
             out.extend_from_slice(&f.xxh3_128.to_le_bytes());
@@ -55,7 +59,6 @@ impl ArchiveManifest {
                 write_bytes(g, &mut out);
             }
         }
-        write_uvarint(self.fallbacks.header_fallbacks, &mut out);
         write_uvarint(self.fallbacks.feature_fallbacks, &mut out);
         write_uvarint(self.fallbacks.sequence_fallbacks, &mut out);
         write_uvarint(self.fallbacks.total_records, &mut out);
@@ -75,12 +78,14 @@ impl ArchiveManifest {
         let mut files = Vec::with_capacity(nf);
         for _ in 0..nf {
             let filename = String::from_utf8_lossy(read_bytes(data, &mut pos)?).into_owned();
+            let suffix = read_opt_str(data, &mut pos)?;
             if pos + 2 > data.len() {
                 return Err(GbarsError::InvalidArchive("EOF reading file entry".into()));
             }
             let format = match data[pos] {
                 0 => FlatFileFormat::GenBank,
                 1 => FlatFileFormat::Embl,
+                2 => FlatFileFormat::UniProt,
                 other => {
                     return Err(GbarsError::InvalidArchive(format!(
                         "invalid file format {other}"
@@ -91,7 +96,6 @@ impl ArchiveManifest {
             pos += 2;
             let was_gzip = (flags & 1) != 0;
             let crlf = (flags & 2) != 0;
-            let no_final_newline = (flags & 4) != 0;
             let original_size = read_uvarint(data, &mut pos)?;
             if pos + 16 > data.len() {
                 return Err(GbarsError::InvalidArchive("EOF reading xxh3_128".into()));
@@ -107,10 +111,10 @@ impl ArchiveManifest {
             }
             files.push(FileEntry {
                 filename,
+                suffix,
                 format,
                 was_gzip,
                 crlf,
-                no_final_newline,
                 original_size,
                 xxh3_128,
                 preamble,
@@ -119,7 +123,6 @@ impl ArchiveManifest {
                 gap_afters,
             });
         }
-        let header_fallbacks = read_uvarint(data, &mut pos)?;
         let feature_fallbacks = read_uvarint(data, &mut pos)?;
         let sequence_fallbacks = read_uvarint(data, &mut pos)?;
         let total_records = read_uvarint(data, &mut pos)?;
@@ -142,7 +145,6 @@ impl ArchiveManifest {
         Ok(Self {
             files,
             fallbacks: FallbackCounts {
-                header_fallbacks,
                 feature_fallbacks,
                 sequence_fallbacks,
                 total_records,

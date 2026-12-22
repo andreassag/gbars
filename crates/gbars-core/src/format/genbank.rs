@@ -2,8 +2,11 @@ use crate::error::{GbarsError, Result};
 use crate::format::header::{Header, HeaderField};
 use crate::format::location::Location;
 use crate::format::qualifier::Qualifier;
-use crate::format::wrap::{WrappedSegments, wrap_location};
-use crate::format::{Feature, Record, Sequence, split_lines_no_eol};
+use crate::format::wrap::WrappedSegments;
+use crate::format::{
+    Feature, Record, parse_features_with_fallback, parse_sequence_with_fallback,
+    split_lines_no_eol, write_features_canonical, write_record_original, write_right_aligned_usize,
+};
 use crate::io::FlatFileFormat;
 
 pub fn parse_record(raw: &[u8]) -> Result<Record> {
@@ -75,32 +78,9 @@ pub fn parse_record(raw: &[u8]) -> Result<Record> {
             }
             idx += 1;
         }
-        let feat_lines = &lines[feat_start..idx];
-        match parse_feature_lines(feat_lines, false) {
-            Some(parsed) => {
-                // Verify exact round-trip of feature lines
-                let mut check = Vec::new();
-                write_feature_lines_raw(&parsed, false, &mut check);
-                let mut orig = Vec::new();
-                for l in feat_lines {
-                    orig.extend_from_slice(l);
-                    orig.push(b'\n');
-                }
-                if check == orig {
-                    features = parsed;
-                } else {
-                    features_fallback = Some(orig);
-                }
-            }
-            None => {
-                let mut orig = Vec::new();
-                for l in feat_lines {
-                    orig.extend_from_slice(l);
-                    orig.push(b'\n');
-                }
-                features_fallback = Some(orig);
-            }
-        }
+        let (parsed, fb) = parse_features_with_fallback(&lines[feat_start..idx], false);
+        features = parsed;
+        features_fallback = fb;
     }
 
     // 3. Mid lines (BASE COUNT, CONTIG, etc.) before ORIGIN or //
@@ -123,30 +103,11 @@ pub fn parse_record(raw: &[u8]) -> Result<Record> {
         while idx < lines.len() && lines[idx] != b"//" {
             idx += 1;
         }
-        let seq_lines = &lines[seq_start..idx];
-        let mut residues = Vec::with_capacity(seq_lines.len() * 60);
-        let mut raw_body = Vec::new();
-        for l in seq_lines {
-            raw_body.extend_from_slice(l);
-            raw_body.push(b'\n');
-            for &b in *l {
-                if b.is_ascii_alphabetic() {
-                    residues.push(b);
-                }
-            }
-        }
-        let mut canonical_body = Vec::new();
-        write_seq_body_preserving_case(&residues, &mut canonical_body);
-        let body_fallback = if canonical_body == raw_body {
-            None
-        } else {
-            Some(raw_body)
-        };
-        sequence = Some(Sequence {
+        sequence = Some(parse_sequence_with_fallback(
             header_line,
-            residues,
-            body_fallback,
-        });
+            &lines[seq_start..idx],
+            write_seq_body_preserving_case,
+        ));
     }
 
     // 5. Terminator
@@ -170,6 +131,15 @@ pub fn parse_record(raw: &[u8]) -> Result<Record> {
         sequence,
         terminator,
     })
+}
+
+#[inline]
+fn is_feature_continuation(line: &[u8], is_embl: bool) -> bool {
+    if is_embl {
+        line.len() >= 21 && line.starts_with(b"FT                   ")
+    } else {
+        line.len() >= 21 && line[..21].iter().all(|&b| b == b' ')
+    }
 }
 
 pub(crate) fn parse_feature_lines(lines: &[&[u8]], is_embl: bool) -> Option<Vec<Feature>> {
@@ -198,12 +168,7 @@ pub(crate) fn parse_feature_lines(lines: &[&[u8]], is_embl: bool) -> Option<Vec<
         // Collect continuation lines of location until a qualifier `/...` or next feature
         while i < lines.len() {
             let l = lines[i];
-            let is_cont = if is_embl {
-                l.starts_with(b"FT                   ") && l.len() >= 21
-            } else {
-                l.len() >= 21 && l[..21].iter().all(|&b| b == b' ')
-            };
-            if !is_cont {
+            if !is_feature_continuation(l, is_embl) {
                 break;
             }
             let content = &l[21..];
@@ -225,12 +190,7 @@ pub(crate) fn parse_feature_lines(lines: &[&[u8]], is_embl: bool) -> Option<Vec<
         let mut qualifiers = Vec::new();
         while i < lines.len() {
             let l = lines[i];
-            let is_cont = if is_embl {
-                l.starts_with(b"FT                   ") && l.len() >= 21
-            } else {
-                l.len() >= 21 && l[..21].iter().all(|&b| b == b' ')
-            };
-            if !is_cont {
+            if !is_feature_continuation(l, is_embl) {
                 break;
             }
             let content = &l[21..];
@@ -243,12 +203,7 @@ pub(crate) fn parse_feature_lines(lines: &[&[u8]], is_embl: bool) -> Option<Vec<
 
             while i < lines.len() {
                 let nl = lines[i];
-                let n_cont = if is_embl {
-                    nl.starts_with(b"FT                   ") && nl.len() >= 21
-                } else {
-                    nl.len() >= 21 && nl[..21].iter().all(|&b| b == b' ')
-                };
-                if !n_cont {
+                if !is_feature_continuation(nl, is_embl) {
                     break;
                 }
                 let n_content = &nl[21..];
@@ -269,7 +224,6 @@ pub(crate) fn parse_feature_lines(lines: &[&[u8]], is_embl: bool) -> Option<Vec<
             location,
             location_raw,
             qualifiers,
-            raw_fallback: None,
         });
     }
     Some(features)
@@ -300,22 +254,13 @@ fn update_quote_state(mut in_quotes: bool, segment: &[u8], is_first_line: bool) 
 }
 
 pub fn write_feature_lines_raw(features: &[Feature], is_embl: bool, out: &mut Vec<u8>) {
-    let cont_prefix: &[u8] = if is_embl {
-        b"FT                   "
+    let (key_prefix, cont_prefix): (&[u8], &[u8]) = if is_embl {
+        (b"FT   ", b"FT                   ")
     } else {
-        b"                     "
+        (b"     ", b"                     ")
     };
     for feat in features {
-        if let Some(raw) = &feat.raw_fallback {
-            out.extend_from_slice(raw);
-            continue;
-        }
-        // First line: prefix + key padded to 16 + loc_segs[0]
-        if is_embl {
-            out.extend_from_slice(b"FT   ");
-        } else {
-            out.extend_from_slice(b"     ");
-        }
+        out.extend_from_slice(key_prefix);
         let key_bytes = feat.key.as_bytes();
         out.extend_from_slice(key_bytes);
         if key_bytes.len() < 16 {
@@ -349,35 +294,7 @@ pub fn write_feature_lines_raw(features: &[Feature], is_embl: bool, out: &mut Ve
 }
 
 pub fn write_original(rec: &Record, out: &mut Vec<u8>) {
-    for f in &rec.header.fields {
-        for l in &f.raw_lines {
-            out.extend_from_slice(l);
-            out.push(b'\n');
-        }
-    }
-    for hl in &rec.features_header_lines {
-        out.extend_from_slice(hl);
-        out.push(b'\n');
-    }
-    if let Some(fb) = &rec.features_fallback {
-        out.extend_from_slice(fb);
-    } else {
-        write_feature_lines_raw(&rec.features, false, out);
-    }
-    for ml in &rec.mid_lines {
-        out.extend_from_slice(ml);
-        out.push(b'\n');
-    }
-    if let Some(seq) = &rec.sequence {
-        out.extend_from_slice(&seq.header_line);
-        out.push(b'\n');
-        if let Some(fb) = &seq.body_fallback {
-            out.extend_from_slice(fb);
-        } else {
-            write_seq_body_preserving_case(&seq.residues, out);
-        }
-    }
-    out.extend_from_slice(&rec.terminator);
+    write_record_original(rec, false, write_seq_body_preserving_case, out);
 }
 
 pub fn write_canonical(rec: &Record, out: &mut Vec<u8>) {
@@ -388,29 +305,7 @@ pub fn write_canonical(rec: &Record, out: &mut Vec<u8>) {
         }
     }
     out.extend_from_slice(b"FEATURES             Location/Qualifiers\n");
-    for feat in &rec.features {
-        out.extend_from_slice(b"     ");
-        let kb = feat.key.as_bytes();
-        out.extend_from_slice(kb);
-        if kb.len() < 16 {
-            out.resize(out.len() + (16 - kb.len()), b' ');
-        }
-        let loc_lines = wrap_location(&feat.location.to_string(), 58);
-        out.extend_from_slice(loc_lines[0].as_bytes());
-        out.push(b'\n');
-        for l in &loc_lines[1..] {
-            out.extend_from_slice(b"                     ");
-            out.extend_from_slice(l.as_bytes());
-            out.push(b'\n');
-        }
-        for q in &feat.qualifiers {
-            for line in q.format_canonical(58) {
-                out.extend_from_slice(b"                     ");
-                out.extend_from_slice(line.as_bytes());
-                out.push(b'\n');
-            }
-        }
-    }
+    write_features_canonical(&rec.features, false, 58, out);
     for ml in &rec.mid_lines {
         out.extend_from_slice(ml);
         out.push(b'\n');
@@ -431,18 +326,21 @@ pub fn write_seq_body_preserving_case(residues: &[u8], out: &mut Vec<u8>) {
 }
 
 fn write_seq_body_inner(residues: &[u8], force_lower: bool, out: &mut Vec<u8>) {
-    use std::io::Write;
+    let lines = residues.len().div_ceil(60);
+    out.reserve(lines * 76);
     let mut pos = 1usize;
+    let mut lower_buf = [0u8; 10];
     for chunk in residues.chunks(60) {
-        let _ = write!(out, "{:>9}", pos);
+        write_right_aligned_usize(pos, 9, out);
         for grp in chunk.chunks(10) {
             out.push(b' ');
-            for &b in grp {
-                out.push(if force_lower {
-                    b.to_ascii_lowercase()
-                } else {
-                    b
-                });
+            if force_lower {
+                for (d, &s) in lower_buf.iter_mut().zip(grp.iter()) {
+                    *d = s.to_ascii_lowercase();
+                }
+                out.extend_from_slice(&lower_buf[..grp.len()]);
+            } else {
+                out.extend_from_slice(grp);
             }
         }
         out.push(b'\n');

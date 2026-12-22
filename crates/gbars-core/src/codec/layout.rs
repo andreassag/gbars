@@ -15,19 +15,7 @@ pub fn encode_location_layout(canonical_loc: &str, raw: &WrappedSegments, out: &
         out.push(1); // canonical 59
         return;
     }
-    if can_reconstruct_from_lengths(canonical_loc.as_bytes(), &raw.segments, false) {
-        out.push(2); // explicit lengths on canonical_loc
-        write_uvarint(raw.segments.len() as u64, out);
-        for s in &raw.segments {
-            write_uvarint(s.len() as u64, out);
-        }
-        return;
-    }
-    out.push(3); // raw segments
-    write_uvarint(raw.segments.len() as u64, out);
-    for s in &raw.segments {
-        write_bytes(s, out);
-    }
+    encode_layout_fallback(Some(canonical_loc.as_bytes()), raw, out);
 }
 
 pub fn decode_location_layout(
@@ -35,48 +23,13 @@ pub fn decode_location_layout(
     data: &[u8],
     pos: &mut usize,
 ) -> Result<WrappedSegments> {
-    if *pos >= data.len() {
-        return Err(GbarsError::InvalidArchive(
-            "EOF reading location layout".into(),
-        ));
-    }
-    let tag = data[*pos];
-    *pos += 1;
-    let segments = match tag {
-        0 => wrap_location(canonical_loc, 58)
-            .into_iter()
-            .map(|s| s.into_bytes())
-            .collect(),
-        1 => wrap_location(canonical_loc, 59)
-            .into_iter()
-            .map(|s| s.into_bytes())
-            .collect(),
-        2 => {
-            let n = read_uvarint(data, pos)? as usize;
-            let mut lens = Vec::with_capacity(n);
-            for _ in 0..n {
-                lens.push(read_uvarint(data, pos)? as usize);
-            }
-            reconstruct_from_lengths(canonical_loc.as_bytes(), &lens, false)?
-        }
-        3 => {
-            let n = read_uvarint(data, pos)? as usize;
-            let mut segs = Vec::with_capacity(n);
-            for _ in 0..n {
-                segs.push(read_bytes(data, pos)?.to_vec());
-            }
-            segs
-        }
-        _ => {
-            return Err(GbarsError::InvalidArchive(
-                "invalid location layout tag".into(),
-            ));
-        }
-    };
-    Ok(WrappedSegments {
-        segments,
-        join_with_space: false,
-    })
+    decode_layout_inner(
+        data,
+        pos,
+        false,
+        |w| wrap_location(canonical_loc, w),
+        || Some(canonical_loc.as_bytes().to_vec()),
+    )
 }
 
 /// Encode the wrapping layout of a `Qualifier` relative to `Qualifier::format_canonical`.
@@ -96,8 +49,35 @@ pub fn encode_qualifier_layout(qual: &Qualifier, out: &mut Vec<u8>) {
         return;
     }
     let full = qual.format_canonical(usize::MAX);
-    if full.len() == 1
-        && can_reconstruct_from_lengths(full[0].as_bytes(), &raw.segments, raw.join_with_space)
+    let full_bytes = if full.len() == 1 {
+        Some(full[0].as_bytes())
+    } else {
+        None
+    };
+    encode_layout_fallback(full_bytes, raw, out);
+}
+
+pub fn decode_qualifier_layout(
+    qual: &Qualifier,
+    join_with_space: bool,
+    data: &[u8],
+    pos: &mut usize,
+) -> Result<WrappedSegments> {
+    decode_layout_inner(
+        data,
+        pos,
+        join_with_space,
+        |w| qual.format_canonical(w),
+        || {
+            let full = qual.format_canonical(usize::MAX);
+            full.into_iter().next().map(|s| s.into_bytes())
+        },
+    )
+}
+
+fn encode_layout_fallback(full_bytes: Option<&[u8]>, raw: &WrappedSegments, out: &mut Vec<u8>) {
+    if let Some(full) = full_bytes
+        && can_reconstruct_from_lengths(full, &raw.segments, raw.join_with_space)
     {
         out.push(2); // explicit lengths
         write_uvarint(raw.segments.len() as u64, out);
@@ -113,38 +93,41 @@ pub fn encode_qualifier_layout(qual: &Qualifier, out: &mut Vec<u8>) {
     }
 }
 
-pub fn decode_qualifier_layout(
-    qual: &Qualifier,
-    join_with_space: bool,
+fn decode_layout_inner<F, G>(
     data: &[u8],
     pos: &mut usize,
-) -> Result<WrappedSegments> {
+    join_with_space: bool,
+    canonical_wrap: F,
+    full_single: G,
+) -> Result<WrappedSegments>
+where
+    F: FnOnce(usize) -> Vec<String>,
+    G: FnOnce() -> Option<Vec<u8>>,
+{
     if *pos >= data.len() {
-        return Err(GbarsError::InvalidArchive(
-            "EOF reading qualifier layout".into(),
-        ));
+        return Err(GbarsError::InvalidArchive("EOF reading layout tag".into()));
     }
     let tag = data[*pos];
     *pos += 1;
     let segments = match tag {
-        0 => qual
-            .format_canonical(58)
+        0 => canonical_wrap(58)
             .into_iter()
             .map(|s| s.into_bytes())
             .collect(),
-        1 => qual
-            .format_canonical(59)
+        1 => canonical_wrap(59)
             .into_iter()
             .map(|s| s.into_bytes())
             .collect(),
         2 => {
-            let full = qual.format_canonical(usize::MAX);
+            let full = full_single().ok_or_else(|| {
+                GbarsError::InvalidArchive("missing canonical layout text".into())
+            })?;
             let n = read_uvarint(data, pos)? as usize;
             let mut lens = Vec::with_capacity(n);
             for _ in 0..n {
                 lens.push(read_uvarint(data, pos)? as usize);
             }
-            reconstruct_from_lengths(full[0].as_bytes(), &lens, join_with_space)?
+            reconstruct_from_lengths(&full, &lens, join_with_space)?
         }
         3 => {
             let n = read_uvarint(data, pos)? as usize;
@@ -155,9 +138,7 @@ pub fn decode_qualifier_layout(
             segs
         }
         _ => {
-            return Err(GbarsError::InvalidArchive(
-                "invalid qualifier layout tag".into(),
-            ));
+            return Err(GbarsError::InvalidArchive("invalid layout tag".into()));
         }
     };
     Ok(WrappedSegments {

@@ -1,7 +1,8 @@
-use crate::codec::varint::{read_bytes, read_uvarint, write_bytes, write_uvarint};
-use crate::container::BlockKind;
+use crate::codec::varint::{
+    read_bytes, read_opt_str, read_uvarint, write_bytes, write_opt_str, write_uvarint,
+};
 use crate::error::{GbarsError, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub const DEFAULT_INDEXED_QUALIFIERS: &[&str] = &[
     "gene",
@@ -13,11 +14,31 @@ pub const DEFAULT_INDEXED_QUALIFIERS: &[&str] = &[
     "product",
 ];
 
+/// Controls whether a lazy compact query index is written into the archive footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum IndexMode {
+    /// Store compact 64-bit hash postings + trigram Bloom filters on multi-record/multi-block archives;
+    /// omit query postings on single-block, single-record archives where direct scan is already sub-millisecond.
+    #[default]
+    Compact,
+    /// Omit the query index completely (`Archive::query` always scans blocks).
+    None,
+}
+
+impl IndexMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IndexMode::Compact => "compact",
+            IndexMode::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BlockLocation {
     pub offset: u64,
     pub len: u64,
-    pub kind: BlockKind,
 }
 
 #[derive(Debug, Clone)]
@@ -32,19 +53,16 @@ pub struct RecordIndexEntry {
     pub record_idx_in_block: u32,
     /// `(block_id, start_1based, len_bp)` for external sequence chunks (> 1 Mbp records).
     pub seq_chunks: Vec<(u32, u64, u64)>,
-    /// Feature intervals sorted by `start`: `(start, end, prefix_max_end, feat_idx)`.
-    pub feature_intervals: Vec<(u64, u64, u64, u32)>,
 }
 
+/// Eager structural index loaded on `Archive::open`.
 #[derive(Debug, Clone, Default)]
 pub struct ArchiveIndex {
+    pub index_mode: IndexMode,
     pub blocks: Vec<BlockLocation>,
     pub records: Vec<RecordIndexEntry>,
     pub acc_map: HashMap<String, u32>,
     pub indexed_qualifiers: Vec<String>,
-    /// `(qual_name, exact_value) -> [(record_id, feat_idx)]`
-    pub qual_index: HashMap<(String, String), Vec<(u32, u32)>>,
-    pub distinct_products: Vec<String>,
 }
 
 impl ArchiveIndex {
@@ -66,7 +84,6 @@ impl ArchiveIndex {
 
     pub fn lookup_record(&self, name: &str) -> Option<u32> {
         self.acc_map.get(name).copied().or_else(|| {
-            // Also try stripping `.version` if caller passed `ACC.V` or vice versa
             if let Some((stem, _)) = name.split_once('.') {
                 self.acc_map.get(stem).copied()
             } else {
@@ -77,11 +94,14 @@ impl ArchiveIndex {
 
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        out.push(match self.index_mode {
+            IndexMode::Compact => 0,
+            IndexMode::None => 1,
+        });
         write_uvarint(self.blocks.len() as u64, &mut out);
         for b in &self.blocks {
             write_uvarint(b.offset, &mut out);
             write_uvarint(b.len, &mut out);
-            out.push(b.kind as u8);
         }
 
         write_uvarint(self.records.len() as u64, &mut out);
@@ -101,82 +121,37 @@ impl ArchiveIndex {
                 write_uvarint(st, &mut out);
                 write_uvarint(ln, &mut out);
             }
-
-            write_uvarint(r.feature_intervals.len() as u64, &mut out);
-            let mut prev_s = 0u64;
-            for &(s, e, pmax, fidx) in &r.feature_intervals {
-                write_uvarint(s - prev_s, &mut out);
-                write_uvarint(e.saturating_sub(s), &mut out);
-                write_uvarint(pmax, &mut out);
-                write_uvarint(fidx as u64, &mut out);
-                prev_s = s;
-            }
         }
 
         write_uvarint(self.indexed_qualifiers.len() as u64, &mut out);
         for q in &self.indexed_qualifiers {
             write_bytes(q.as_bytes(), &mut out);
         }
-
-        // Group qual_index by qualifier name and prefix-compress sorted values
-        type QualPostingsMap<'a> =
-            std::collections::BTreeMap<&'a str, Vec<(&'a str, &'a [(u32, u32)])>>;
-        let mut by_name: QualPostingsMap<'_> = std::collections::BTreeMap::new();
-        for ((qn, qv), postings) in &self.qual_index {
-            by_name
-                .entry(qn.as_str())
-                .or_default()
-                .push((qv.as_str(), postings.as_slice()));
-        }
-        write_uvarint(by_name.len() as u64, &mut out);
-        for (qn, mut entries) in by_name {
-            write_bytes(qn.as_bytes(), &mut out);
-            entries.sort_by_key(|(qv, _)| *qv);
-            write_uvarint(entries.len() as u64, &mut out);
-            let mut prev_qv: &[u8] = b"";
-            for (qv, postings) in entries {
-                let qb = qv.as_bytes();
-                let lcp = prev_qv
-                    .iter()
-                    .zip(qb.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                write_uvarint(lcp as u64, &mut out);
-                write_bytes(&qb[lcp..], &mut out);
-                write_uvarint(postings.len() as u64, &mut out);
-                let mut prev_rid = 0u32;
-                for &(rid, fidx) in postings {
-                    write_uvarint((rid - prev_rid) as u64, &mut out);
-                    write_uvarint(fidx as u64, &mut out);
-                    prev_rid = rid;
-                }
-                prev_qv = qb;
-            }
-        }
         out
     }
 
     pub fn deserialize(data: &[u8]) -> Result<Self> {
         let mut pos = 0;
+        if pos >= data.len() {
+            return Err(GbarsError::InvalidArchive("EOF reading index mode".into()));
+        }
+        let index_mode = match data[pos] {
+            0 => IndexMode::Compact,
+            1 => IndexMode::None,
+            other => {
+                return Err(GbarsError::InvalidArchive(format!(
+                    "invalid index mode {other}"
+                )));
+            }
+        };
+        pos += 1;
+
         let nb = read_uvarint(data, &mut pos)? as usize;
         let mut blocks = Vec::with_capacity(nb);
         for _ in 0..nb {
             let offset = read_uvarint(data, &mut pos)?;
             let len = read_uvarint(data, &mut pos)?;
-            if pos >= data.len() {
-                return Err(GbarsError::InvalidArchive("EOF reading block kind".into()));
-            }
-            let kind = match data[pos] {
-                0 => BlockKind::RecordBatch,
-                1 => BlockKind::SeqChunk,
-                other => {
-                    return Err(GbarsError::InvalidArchive(format!(
-                        "invalid block kind {other}"
-                    )));
-                }
-            };
-            pos += 1;
-            blocks.push(BlockLocation { offset, len, kind });
+            blocks.push(BlockLocation { offset, len });
         }
 
         let nr = read_uvarint(data, &mut pos)? as usize;
@@ -206,20 +181,6 @@ impl ArchiveIndex {
                 seq_chunks.push((bid, st, ln));
             }
 
-            let ni = read_uvarint(data, &mut pos)? as usize;
-            let mut feature_intervals = Vec::with_capacity(ni);
-            let mut prev_s = 0u64;
-            for _ in 0..ni {
-                let ds = read_uvarint(data, &mut pos)?;
-                let s = prev_s + ds;
-                let dlen = read_uvarint(data, &mut pos)?;
-                let e = s + dlen;
-                let pmax = read_uvarint(data, &mut pos)?;
-                let fidx = read_uvarint(data, &mut pos)? as u32;
-                feature_intervals.push((s, e, pmax, fidx));
-                prev_s = s;
-            }
-
             records.push(RecordIndexEntry {
                 file_id,
                 accession,
@@ -230,7 +191,6 @@ impl ArchiveIndex {
                 record_block_id,
                 record_idx_in_block,
                 seq_chunks,
-                feature_intervals,
             });
         }
 
@@ -241,72 +201,164 @@ impl ArchiveIndex {
                 .push(String::from_utf8_lossy(read_bytes(data, &mut pos)?).into_owned());
         }
 
-        let nqn = read_uvarint(data, &mut pos)? as usize;
-        let mut qual_index = HashMap::new();
-        let mut distinct_products = Vec::new();
-        for _ in 0..nqn {
-            let qn = String::from_utf8_lossy(read_bytes(data, &mut pos)?).into_owned();
-            let ne = read_uvarint(data, &mut pos)? as usize;
-            let mut prev_qv: Vec<u8> = Vec::new();
-            for _ in 0..ne {
-                let lcp = read_uvarint(data, &mut pos)? as usize;
-                let suffix = read_bytes(data, &mut pos)?;
-                let mut qv_bytes = Vec::with_capacity(lcp + suffix.len());
-                qv_bytes.extend_from_slice(&prev_qv[..lcp]);
-                qv_bytes.extend_from_slice(suffix);
-                let qv = String::from_utf8_lossy(&qv_bytes).into_owned();
-                if qn == "product" {
-                    distinct_products.push(qv.clone());
-                }
-                let np = read_uvarint(data, &mut pos)? as usize;
-                let mut postings = Vec::with_capacity(np);
-                let mut prev_rid = 0u32;
-                for _ in 0..np {
-                    let drid = read_uvarint(data, &mut pos)? as u32;
-                    let rid = prev_rid + drid;
-                    let fidx = read_uvarint(data, &mut pos)? as u32;
-                    postings.push((rid, fidx));
-                    prev_rid = rid;
-                }
-                qual_index.insert((qn.clone(), qv), postings);
-                prev_qv = qv_bytes;
-            }
-        }
-
         let mut idx = Self {
+            index_mode,
             blocks,
             records,
             acc_map: HashMap::new(),
             indexed_qualifiers,
-            qual_index,
-            distinct_products,
         };
         idx.build_acc_map();
         Ok(idx)
     }
 }
 
-fn write_opt_str(s: Option<&str>, out: &mut Vec<u8>) {
-    match s {
-        Some(v) => {
-            out.push(1);
-            write_bytes(v.as_bytes(), out);
-        }
-        None => out.push(0),
+/// Hash a `(qual_name, value)` pair into a 64-bit `XXH3` key for compact query postings.
+#[inline]
+pub fn hash_qual_pair(qual_name: &str, value: &str) -> u64 {
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    h.update(qual_name.as_bytes());
+    h.update(&[0]);
+    h.update(value.as_bytes());
+    h.digest()
+}
+
+/// Add all ASCII-lowercased 3-grams of `text` to a 512-byte (4096-bit) Bloom filter.
+pub fn insert_trigrams(bloom: &mut [u8; 512], text: &str) {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes.len() < 3 {
+        return;
+    }
+    for tri in bytes.windows(3) {
+        let h = xxhash_rust::xxh3::xxh3_64(tri);
+        let b1 = (h & 4095) as usize;
+        let b2 = ((h >> 12) & 4095) as usize;
+        bloom[b1 >> 3] |= 1 << (b1 & 7);
+        bloom[b2 >> 3] |= 1 << (b2 & 7);
     }
 }
 
-fn read_opt_str(data: &[u8], pos: &mut usize) -> Result<Option<String>> {
-    if *pos >= data.len() {
-        return Err(GbarsError::InvalidArchive("EOF reading opt str".into()));
+/// Return `true` if all ASCII-lowercased 3-grams of `needle` are present in `bloom`.
+pub fn bloom_may_contain(bloom: &[u8; 512], needle: &str) -> bool {
+    let lower = needle.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes.len() < 3 {
+        return true;
     }
-    let tag = data[*pos];
-    *pos += 1;
-    if tag == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(
-            String::from_utf8_lossy(read_bytes(data, pos)?).into_owned(),
-        ))
+    for tri in bytes.windows(3) {
+        let h = xxhash_rust::xxh3::xxh3_64(tri);
+        let b1 = (h & 4095) as usize;
+        let b2 = ((h >> 12) & 4095) as usize;
+        if (bloom[b1 >> 3] & (1 << (b1 & 7))) == 0 || (bloom[b2 >> 3] & (1 << (b2 & 7))) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lazy compact query index stored in its own footer section and loaded only on `Archive::query()`.
+#[derive(Debug, Clone, Default)]
+pub struct QueryIndex {
+    /// Sorted by `u64` hash of `qual_name\0value`; postings are sorted unique `record_id`s.
+    pub hash_postings: Vec<(u64, Vec<u32>)>,
+    /// Per-`RecordBatch` block 4096-bit Bloom filter over lowercased `/product` trigrams.
+    pub product_trigrams: Vec<(u32, [u8; 512])>,
+}
+
+impl QueryIndex {
+    pub fn is_empty(&self) -> bool {
+        self.hash_postings.is_empty() && self.product_trigrams.is_empty()
+    }
+
+    pub fn lookup_hash(&self, h: u64) -> Option<&[u32]> {
+        self.hash_postings
+            .binary_search_by_key(&h, |(k, _)| *k)
+            .ok()
+            .map(|i| self.hash_postings[i].1.as_slice())
+    }
+
+    pub fn from_maps(
+        postings_map: BTreeMap<u64, Vec<u32>>,
+        trigrams_map: BTreeMap<u32, [u8; 512]>,
+    ) -> Self {
+        let mut hash_postings = Vec::with_capacity(postings_map.len());
+        for (h, mut rids) in postings_map {
+            rids.sort_unstable();
+            rids.dedup();
+            hash_postings.push((h, rids));
+        }
+        let product_trigrams = trigrams_map.into_iter().collect();
+        Self {
+            hash_postings,
+            product_trigrams,
+        }
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_uvarint(self.hash_postings.len() as u64, &mut out);
+        let mut prev_h = 0u64;
+        for (h, rids) in &self.hash_postings {
+            write_uvarint(h - prev_h, &mut out);
+            prev_h = *h;
+            write_uvarint(rids.len() as u64, &mut out);
+            let mut prev_r = 0u32;
+            for &rid in rids {
+                write_uvarint((rid - prev_r) as u64, &mut out);
+                prev_r = rid;
+            }
+        }
+        write_uvarint(self.product_trigrams.len() as u64, &mut out);
+        for (bid, bloom) in &self.product_trigrams {
+            write_uvarint(*bid as u64, &mut out);
+            out.extend_from_slice(bloom);
+        }
+        out
+    }
+
+    pub fn deserialize(data: &[u8]) -> Result<Self> {
+        if data.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut pos = 0usize;
+        let nh = read_uvarint(data, &mut pos)? as usize;
+        let mut hash_postings = Vec::with_capacity(nh);
+        let mut prev_h = 0u64;
+        for _ in 0..nh {
+            let dh = read_uvarint(data, &mut pos)?;
+            let h = prev_h + dh;
+            prev_h = h;
+            let nr = read_uvarint(data, &mut pos)? as usize;
+            let mut rids = Vec::with_capacity(nr);
+            let mut prev_r = 0u32;
+            for _ in 0..nr {
+                let dr = read_uvarint(data, &mut pos)? as u32;
+                let rid = prev_r + dr;
+                prev_r = rid;
+                rids.push(rid);
+            }
+            hash_postings.push((h, rids));
+        }
+
+        let nt = read_uvarint(data, &mut pos)? as usize;
+        let mut product_trigrams = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            let bid = read_uvarint(data, &mut pos)? as u32;
+            if pos + 512 > data.len() {
+                return Err(GbarsError::InvalidArchive(
+                    "EOF reading trigram bloom".into(),
+                ));
+            }
+            let mut bloom = [0u8; 512];
+            bloom.copy_from_slice(&data[pos..pos + 512]);
+            pos += 512;
+            product_trigrams.push((bid, bloom));
+        }
+
+        Ok(Self {
+            hash_postings,
+            product_trigrams,
+        })
     }
 }

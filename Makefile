@@ -1,55 +1,39 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help setup hooks fixtures specs build wheel test test-rust test-py fmt fmt-check lint audit check coverage docs docs-serve bench clean
+.PHONY: help setup download build fmt lint test check coverage docs bench clean
 
 help: ## Show available targets
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
 
 setup: ## Install Python dev/docs deps and git pre-commit/pre-push hooks
 	uv sync --all-groups
 	pre-commit install --hook-type pre-commit --hook-type pre-push
 
-hooks: ## Install git pre-commit and pre-push hooks
-	pre-commit install --hook-type pre-commit --hook-type pre-push
-
-fixtures: ## Download large real-world GenBank/EMBL test fixtures
+download: ## Download large test fixtures and public INSDC/GenBank/EMBL specification texts
 	./scripts/fetch_fixtures.sh
-
-specs: ## Download public INSDC/GenBank/EMBL specification texts
 	./scripts/fetch_specs.sh
 
 build: ## Build release Rust binaries and editable Python extension
 	cargo build --release -p gbars-core -p gbars-cli
 	uv run maturin develop --release
 
-wheel: ## Build distributable abi3 Python wheel in dist/
-	uv run maturin build --release --out dist
-
-test-rust: ## Run all Rust unit, property, and CLI integration tests
-	cargo test --workspace --release
-
-test-py: ## Run Python pytest suite
-	uv run pytest -v
-
-test: test-rust test-py ## Run all Rust and Python tests
-
 fmt: ## Format Rust and Python sources
 	cargo fmt --all
 	uv run ruff format python/ tests/python/ scripts/
 
-fmt-check: ## Check Rust and Python formatting
+lint: ## Run format checks, clippy, ruff, and mypy
 	cargo fmt --all -- --check
 	uv run ruff format --check python/ tests/python/ scripts/
-
-lint: fmt-check ## Run format checks, clippy, ruff, and mypy
 	cargo clippy --workspace --all-targets -- -D warnings
 	uv run ruff check python/ tests/python/ scripts/
 	uv run mypy python/ tests/python/
 
-audit: ## Run cargo-deny supply-chain and license audit
-	cargo deny --offline check
+test: ## Run all Rust and Python tests
+	cargo test --workspace --release
+	uv run pytest -v
 
-check: lint test ## Run all linters, type checks, and tests
+check: lint test ## Run linters, tests, and cargo-deny audit
+	cargo deny --offline check
 
 coverage: ## Generate Rust (LCOV + HTML) and Python (XML + HTML) coverage reports
 	mkdir -p coverage
@@ -62,9 +46,6 @@ docs: ## Build MkDocs Material site + rustdoc under site/rust/
 	cargo doc --workspace --exclude gbars-py --no-deps
 	rm -rf site/rust
 	cp -r target/doc site/rust
-
-docs-serve: ## Serve MkDocs documentation locally with live reload
-	uv run --group docs mkdocs serve
 
 bench: ## Run compression and random-access benchmarks
 	uv run python scripts/benchmark.py

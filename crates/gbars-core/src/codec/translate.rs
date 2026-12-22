@@ -3,6 +3,8 @@ use crate::codec::varint::{read_bytes, read_uvarint, write_bytes, write_uvarint}
 use crate::error::{GbarsError, Result};
 use crate::format::Feature;
 use crate::format::location::Location;
+use crate::format::qualifier::Qualifier;
+use std::borrow::Cow;
 
 #[inline]
 fn complement_iupac(b: u8) -> u8 {
@@ -43,9 +45,9 @@ fn complement_iupac(b: u8) -> u8 {
 
 /// Extract spliced coding nucleotide sequence (5'->3') from a feature's location.
 /// `get_slice(start, end)` takes 1-based inclusive coordinates.
-pub fn extract_spliced_dna<F>(feat: &Feature, get_slice: &F) -> Option<Vec<u8>>
+pub fn extract_spliced_dna<'a, F>(feat: &Feature, get_slice: &F) -> Option<Vec<u8>>
 where
-    F: Fn(u64, u64) -> Option<Vec<u8>>,
+    F: Fn(u64, u64) -> Option<Cow<'a, [u8]>>,
 {
     let parts = feat.location.coding_parts()?;
     let mut spliced = Vec::new();
@@ -67,11 +69,24 @@ where
 
 /// Translate a `CDS` (or any coding) feature into its amino-acid sequence using
 /// NCBI `gc.prt` tables, `/codon_start`, `/transl_table`, and `/transl_except`.
-pub fn translate_feature<F>(feat: &Feature, get_slice: &F) -> Option<String>
+pub fn translate_feature<'a, F>(feat: &Feature, get_slice: &F) -> Option<String>
 where
-    F: Fn(u64, u64) -> Option<Vec<u8>>,
+    F: Fn(u64, u64) -> Option<Cow<'a, [u8]>>,
 {
-    let parts = feat.location.coding_parts()?;
+    translate_location_and_qualifiers(&feat.location, &feat.qualifiers, get_slice)
+}
+
+/// Translate a coding feature directly from borrowed `location` and `qualifiers`
+/// without cloning `Feature` metadata.
+pub fn translate_location_and_qualifiers<'a, F>(
+    location: &Location,
+    qualifiers: &[Qualifier],
+    get_slice: &F,
+) -> Option<String>
+where
+    F: Fn(u64, u64) -> Option<Cow<'a, [u8]>>,
+{
+    let parts = location.coding_parts()?;
     let mut spliced = Vec::new();
     // Map each part to its starting 0-based offset in `spliced`
     let mut part_offsets = Vec::with_capacity(parts.len());
@@ -91,8 +106,7 @@ where
         }
     }
 
-    let codon_start = feat
-        .qualifiers
+    let codon_start = qualifiers
         .iter()
         .find(|q| q.name == "codon_start")
         .and_then(|q| q.value.as_deref())
@@ -106,8 +120,7 @@ where
         return Some(String::new());
     }
 
-    let transl_table = feat
-        .qualifiers
+    let transl_table = qualifiers
         .iter()
         .find(|q| q.name == "transl_table")
         .and_then(|q| q.value.as_deref())
@@ -116,7 +129,7 @@ where
 
     let codes = GeneticCodes::global();
     let table = codes.get(transl_table)?;
-    let is_5prime_partial = feat.location.is_5prime_partial();
+    let is_5prime_partial = location.is_5prime_partial();
     let check_start = codon_start == 1 && !is_5prime_partial;
 
     let coding = &spliced[skip..];
@@ -171,7 +184,7 @@ where
 
     // Apply /transl_except overrides
     let mut except_overrode_last = false;
-    for q in &feat.qualifiers {
+    for q in qualifiers {
         if q.name == "transl_except"
             && let Some(val) = &q.value
             && let Some((pos_str, aa_byte)) = parse_transl_except(val)
@@ -257,22 +270,19 @@ fn parse_transl_except(val: &str) -> Option<(&str, u8)> {
     Some((pos_part?, aa))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TranslationElisionKind {
-    Exact,
-    Substitutions,
-    Literal,
+/// Result of decoding a `/translation` qualifier when the computed peptide may be deferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedTranslation {
+    Resolved(String),
+    PendingExact,
+    PendingSubstitutions(Vec<(usize, u8)>),
 }
 
-pub fn encode_translation(
-    computed: Option<&str>,
-    actual: &str,
-    out: &mut Vec<u8>,
-) -> TranslationElisionKind {
+pub fn encode_translation(computed: Option<&str>, actual: &str, out: &mut Vec<u8>) {
     if let Some(comp) = computed {
         if comp == actual {
             out.push(0);
-            return TranslationElisionKind::Exact;
+            return;
         }
         if comp.len() == actual.len() {
             let cb = comp.as_bytes();
@@ -293,16 +303,32 @@ pub fn encode_translation(
                     write_uvarint(pos as u64, out);
                     out.push(aa);
                 }
-                return TranslationElisionKind::Substitutions;
+                return;
             }
         }
     }
     out.push(2);
     write_bytes(actual.as_bytes(), out);
-    TranslationElisionKind::Literal
 }
 
-pub fn decode_translation(computed: Option<&str>, data: &[u8], pos: &mut usize) -> Result<String> {
+pub fn apply_translation_substitutions(computed: &str, diffs: &[(usize, u8)]) -> Result<String> {
+    let mut bytes = computed.as_bytes().to_vec();
+    for &(idx, aa) in diffs {
+        if idx >= bytes.len() {
+            return Err(GbarsError::InvalidArchive(
+                "invalid translation diff".into(),
+            ));
+        }
+        bytes[idx] = aa;
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn decode_translation_deferred(
+    computed: Option<&str>,
+    data: &[u8],
+    pos: &mut usize,
+) -> Result<DecodedTranslation> {
     if *pos >= data.len() {
         return Err(GbarsError::InvalidArchive(
             "EOF reading translation tag".into(),
@@ -311,42 +337,40 @@ pub fn decode_translation(computed: Option<&str>, data: &[u8], pos: &mut usize) 
     let tag = data[*pos];
     *pos += 1;
     match tag {
-        0 => Ok(computed.unwrap_or("").to_string()),
+        0 => match computed {
+            Some(c) => Ok(DecodedTranslation::Resolved(c.to_string())),
+            None => Ok(DecodedTranslation::PendingExact),
+        },
         1 => {
             if *pos >= data.len() {
                 return Err(GbarsError::InvalidArchive("EOF reading diff count".into()));
             }
             let count = data[*pos] as usize;
             *pos += 1;
-            if let Some(comp) = computed {
-                let mut bytes = comp.as_bytes().to_vec();
-                for _ in 0..count {
-                    let idx = read_uvarint(data, pos)? as usize;
-                    if *pos >= data.len() || idx >= bytes.len() {
-                        return Err(GbarsError::InvalidArchive(
-                            "invalid translation diff".into(),
-                        ));
-                    }
-                    bytes[idx] = data[*pos];
-                    *pos += 1;
+            let mut diffs = Vec::with_capacity(count);
+            for _ in 0..count {
+                let idx = read_uvarint(data, pos)? as usize;
+                if *pos >= data.len() {
+                    return Err(GbarsError::InvalidArchive(
+                        "invalid translation diff".into(),
+                    ));
                 }
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
-            } else {
-                for _ in 0..count {
-                    let _idx = read_uvarint(data, pos)?;
-                    if *pos >= data.len() {
-                        return Err(GbarsError::InvalidArchive(
-                            "invalid translation diff".into(),
-                        ));
-                    }
-                    *pos += 1;
-                }
-                Ok(String::new())
+                let aa = data[*pos];
+                *pos += 1;
+                diffs.push((idx, aa));
+            }
+            match computed {
+                Some(c) => Ok(DecodedTranslation::Resolved(
+                    apply_translation_substitutions(c, &diffs)?,
+                )),
+                None => Ok(DecodedTranslation::PendingSubstitutions(diffs)),
             }
         }
         2 => {
             let b = read_bytes(data, pos)?;
-            Ok(String::from_utf8_lossy(b).into_owned())
+            Ok(DecodedTranslation::Resolved(
+                String::from_utf8_lossy(b).into_owned(),
+            ))
         }
         _ => Err(GbarsError::InvalidArchive("invalid translation tag".into())),
     }
@@ -355,7 +379,6 @@ pub fn decode_translation(computed: Option<&str>, data: &[u8], pos: &mut usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::qualifier::Qualifier;
     use crate::format::wrap::WrappedSegments;
 
     #[test]
@@ -370,10 +393,9 @@ mod tests {
                 Qualifier::new_unquoted("transl_table", "11"),
                 Qualifier::new_unquoted("transl_except", "(pos:7..9,aa:Sec)"),
             ],
-            raw_fallback: None,
         };
         let pep = translate_feature(&feat, &|s, e| {
-            Some(dna[(s as usize - 1)..(e as usize)].to_vec())
+            Some(Cow::Borrowed(&dna[(s as usize - 1)..(e as usize)]))
         })
         .unwrap();
         assert_eq!(pep, "MAU");
@@ -385,12 +407,29 @@ mod tests {
             location: Location::parse("<1..9").unwrap(),
             location_raw: WrappedSegments::from_single(b"<1..9".to_vec(), false),
             qualifiers: vec![Qualifier::new_unquoted("transl_table", "11")],
-            raw_fallback: None,
         };
         let pep2 = translate_feature(&feat_partial, &|s, e| {
-            Some(dna_partial[(s as usize - 1)..(e as usize)].to_vec())
+            Some(Cow::Borrowed(&dna_partial[(s as usize - 1)..(e as usize)]))
         })
         .unwrap();
         assert_eq!(pep2, "VA");
+    }
+
+    #[test]
+    fn deferred_translation_preserves_substitutions() {
+        let mut buf = Vec::new();
+        encode_translation(Some("MGOAU"), "MXOAU", &mut buf);
+        let mut pos = 0;
+        let dec = decode_translation_deferred(None, &buf, &mut pos).unwrap();
+        assert_eq!(
+            dec,
+            DecodedTranslation::PendingSubstitutions(vec![(1, b'X')])
+        );
+        if let DecodedTranslation::PendingSubstitutions(diffs) = dec {
+            assert_eq!(
+                apply_translation_substitutions("MGOAU", &diffs).unwrap(),
+                "MXOAU"
+            );
+        }
     }
 }

@@ -1,8 +1,124 @@
-use crate::format::embl::count_bases;
+use crate::error::{GbarsError, Result};
+use crate::format::embl::format_sq_header;
+use crate::format::export::{export_bed, export_fasta, export_gff3, export_gtf, export_json};
 use crate::format::header::{Header, HeaderField};
 use crate::format::wrap::{WrappedSegments, wrap_location, wrap_text};
 use crate::format::{Feature, Record, Sequence};
 use crate::io::FlatFileFormat;
+
+/// Pluggable record exporter for extending `gbars view --format <fmt>` and Python `Record.export`.
+pub trait RecordExporter: Send + Sync {
+    fn format_name(&self) -> &str;
+    fn export(&self, rec: &Record, out: &mut Vec<u8>) -> Result<Vec<String>>;
+}
+
+struct BuiltinFlatExporter(FlatFileFormat);
+
+impl RecordExporter for BuiltinFlatExporter {
+    fn format_name(&self) -> &str {
+        self.0.as_str()
+    }
+
+    fn export(&self, rec: &Record, out: &mut Vec<u8>) -> Result<Vec<String>> {
+        if rec.format == self.0 {
+            rec.write_original(out);
+            Ok(Vec::new())
+        } else {
+            let (converted, warnings) = convert_record(rec, self.0);
+            converted.write_canonical(self.0, out);
+            Ok(warnings)
+        }
+    }
+}
+
+struct TextExporter {
+    name: &'static str,
+    func: fn(&Record) -> String,
+}
+
+impl RecordExporter for TextExporter {
+    fn format_name(&self) -> &str {
+        self.name
+    }
+
+    fn export(&self, rec: &Record, out: &mut Vec<u8>) -> Result<Vec<String>> {
+        out.extend_from_slice((self.func)(rec).as_bytes());
+        Ok(Vec::new())
+    }
+}
+
+/// Registry of built-in and plugin [`RecordExporter`]s.
+pub struct ExporterRegistry {
+    exporters: Vec<Box<dyn RecordExporter>>,
+}
+
+impl Default for ExporterRegistry {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl ExporterRegistry {
+    pub fn new() -> Self {
+        Self {
+            exporters: Vec::new(),
+        }
+    }
+
+    pub fn with_defaults() -> Self {
+        let mut reg = Self::new();
+        reg.register(Box::new(BuiltinFlatExporter(FlatFileFormat::GenBank)));
+        reg.register(Box::new(BuiltinFlatExporter(FlatFileFormat::Embl)));
+        reg.register(Box::new(BuiltinFlatExporter(FlatFileFormat::UniProt)));
+        reg.register(Box::new(TextExporter {
+            name: "gff3",
+            func: export_gff3,
+        }));
+        reg.register(Box::new(TextExporter {
+            name: "gtf",
+            func: export_gtf,
+        }));
+        reg.register(Box::new(TextExporter {
+            name: "bed",
+            func: export_bed,
+        }));
+        reg.register(Box::new(TextExporter {
+            name: "fasta",
+            func: export_fasta,
+        }));
+        reg.register(Box::new(TextExporter {
+            name: "json",
+            func: |r| export_json(r, true),
+        }));
+        reg.register(Box::new(TextExporter {
+            name: "jsonl",
+            func: |r| export_json(r, false),
+        }));
+        reg
+    }
+
+    pub fn register(&mut self, exporter: Box<dyn RecordExporter>) {
+        self.exporters.push(exporter);
+    }
+
+    pub fn formats(&self) -> Vec<&str> {
+        self.exporters.iter().map(|e| e.format_name()).collect()
+    }
+
+    pub fn export(
+        &self,
+        format_name: &str,
+        rec: &Record,
+        out: &mut Vec<u8>,
+    ) -> Result<Vec<String>> {
+        let exp = self
+            .exporters
+            .iter()
+            .find(|e| e.format_name().eq_ignore_ascii_case(format_name))
+            .ok_or_else(|| GbarsError::Format(format!("unknown export format '{format_name}'")))?;
+        exp.export(rec, out)
+    }
+}
 
 pub fn convert_record(rec: &Record, target: FlatFileFormat) -> (Record, Vec<String>) {
     if rec.format == target {
@@ -255,22 +371,10 @@ fn gb_to_embl(rec: &Record) -> (Record, Vec<String>) {
         }
     }
 
-    let sequence = rec.sequence.as_ref().map(|seq| {
-        let (a, c, g, t, o) = count_bases(&seq.residues);
-        let sq = format!(
-            "SQ   Sequence {} BP; {} A; {} C; {} G; {} T; {} other;",
-            seq.residues.len(),
-            a,
-            c,
-            g,
-            t,
-            o
-        );
-        Sequence {
-            header_line: sq.into_bytes(),
-            residues: seq.residues.clone(),
-            body_fallback: None,
-        }
+    let sequence = rec.sequence.as_ref().map(|seq| Sequence {
+        header_line: format_sq_header(&seq.residues).into_bytes(),
+        residues: seq.residues.clone(),
+        body_fallback: None,
     });
 
     (
@@ -546,7 +650,6 @@ fn rewrap_features(features: &[Feature], max_w: usize) -> Vec<Feature> {
                     join_with_space: false,
                 },
                 qualifiers: quals,
-                raw_fallback: None,
             }
         })
         .collect()
@@ -608,12 +711,7 @@ fn gb_wrapped(kw: &str, val: &str) -> HeaderField {
 
 fn format_authors_gb_to_embl(ra: &str) -> String {
     let s = ra.replace(" and ", ", ");
-    let parts: Vec<String> = s
-        .split(',')
-        .collect::<Vec<_>>()
-        .chunks(1)
-        .map(|c| c[0].trim().to_string())
-        .collect();
+    let parts: Vec<String> = s.split(',').map(|p| p.trim().to_string()).collect();
     // Convert `Last,F.M.` -> `Last F.M.` where possible
     let mut out = Vec::new();
     let mut i = 0;
