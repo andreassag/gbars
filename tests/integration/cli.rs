@@ -2170,4 +2170,40 @@ fn cli_v020_suffix_rename_test_stdout_force_threads_noindex() {
             .status
             .success()
     );
+
+    // DNA-LZ flags & file (-o) vs stdout (-c) byte-identical parity
+    let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/NC_045512.2.gb");
+    let lz_gbp = dir.path().join("lz.gbp");
+    assert!(
+        run_gbars(&[
+            "compress",
+            "-k",
+            "-f",
+            "--dna-codec",
+            "lz",
+            "--no-repeat-dict",
+            src.to_str().unwrap(),
+            "-o",
+            lz_gbp.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        run_gbars(&["test", lz_gbp.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    let stdout_out = run_gbars(&[
+        "compress",
+        "-c",
+        "--dna-codec",
+        "lz",
+        "--no-repeat-dict",
+        src.to_str().unwrap(),
+    ]);
+    assert!(stdout_out.status.success());
+    assert_eq!(std::fs::read(&lz_gbp).unwrap(), stdout_out.stdout);
 }

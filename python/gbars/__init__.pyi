@@ -123,6 +123,8 @@ def compress(
     index_mode: str = "compact",
     index_qualifiers: Sequence[str] | None = None,
     train_dict: bool = False,
+    dna_codec: str = "auto",
+    repeat_dict: bool | None = None,
 ) -> None: ...
 def merge(
     srcs: Sequence[str | os.PathLike[str]],
@@ -148,6 +150,8 @@ def repack(
     threads: int = 0,
     index_mode: str = "compact",
     train_dict: bool = False,
+    dna_codec: str = "auto",
+    repeat_dict: bool | None = None,
 ) -> None: ...
 def decompress(
     src: str | os.PathLike[str],

@@ -1,4 +1,10 @@
-use crate::codec::dna::{encode_residues, encode_residues_with_mode, serialize_encoded_dna};
+use crate::codec::dna::{
+    encode_residues, encode_residues_with_mode, is_dna_candidate, serialize_dna_lz_entry,
+    serialize_encoded_dna, split_dna_acgt,
+};
+use crate::codec::dna_lz::{
+    DnaCodecMode, DnaLzConfig, RepeatDict, encode_dna_lz, serialize_repeat_dict,
+};
 use crate::codec::features::{FeatureBatchBuilder, FeatureBatchDecoder, encode_features};
 use crate::codec::varint::{write_bytes, write_uvarint};
 use crate::container::block::{RawBlock, compress_block_with_dict};
@@ -44,6 +50,8 @@ pub struct CompressOptions {
     pub index_mode: IndexMode,
     pub index_qualifiers: Vec<String>,
     pub train_dict: bool,
+    pub dna_codec: DnaCodecMode,
+    pub repeat_dict: Option<bool>,
 }
 
 impl Default for CompressOptions {
@@ -54,6 +62,8 @@ impl Default for CompressOptions {
             index_mode: IndexMode::Compact,
             index_qualifiers: Vec::new(),
             train_dict: false,
+            dna_codec: DnaCodecMode::Auto,
+            repeat_dict: None,
         }
     }
 }
@@ -87,12 +97,40 @@ impl CompressOptions {
         self.train_dict = train_dict;
         self
     }
+
+    pub fn with_dna_codec(mut self, dna_codec: DnaCodecMode) -> Self {
+        self.dna_codec = dna_codec;
+        self
+    }
+
+    pub fn with_repeat_dict(mut self, repeat_dict: bool) -> Self {
+        self.repeat_dict = Some(repeat_dict);
+        self
+    }
+
+    pub(crate) fn use_dna_lz(&self) -> bool {
+        match self.dna_codec {
+            DnaCodecMode::TwoBit => false,
+            DnaCodecMode::DnaLz => true,
+            DnaCodecMode::Auto => self.level >= 10,
+        }
+    }
+
+    pub(crate) fn use_repeat_dict(&self) -> bool {
+        self.repeat_dict.unwrap_or_else(|| self.use_dna_lz())
+    }
 }
 
 struct PendingExtensionSection {
     id: u16,
     raw: Vec<u8>,
     compress: bool,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum PendingItem {
+    SeqChunk { residues: Vec<u8> },
+    RecordBatch { batch: BatchBuilder },
 }
 
 /// Streaming, bounded-memory `.gbp` v1-final archive writer.
@@ -108,9 +146,13 @@ pub struct ArchiveWriter<W: Write> {
     trigrams_map: BTreeMap<u32, [u8; 512]>,
     spatial_map: BTreeMap<u32, Vec<(u64, u64)>>,
     zstd_dict: Option<Vec<u8>>,
+    dna_repeat_dict: Option<RepeatDict>,
+    dna_repeat_dict_used: bool,
+    repeat_dict_decided: bool,
     cur_batch: BatchBuilder,
-    pending_blocks: Vec<RawBlock>,
-    next_block_id: u32,
+    pending_items: Vec<PendingItem>,
+    pending_seq_chunks: usize,
+    pending_bytes: usize,
     record_batch_count: usize,
     global_rec_id: u32,
     stream_accum: HashMap<u8, (u64, u64)>,
@@ -151,6 +193,8 @@ impl<W: Write> ArchiveWriter<W> {
         };
         let wave_limit = (eff_threads * 2).clamp(2, 16);
 
+        let repeat_dict_decided = !(opts.use_dna_lz() && opts.use_repeat_dict());
+
         Ok(Self {
             writer,
             bytes_written: 16,
@@ -163,9 +207,13 @@ impl<W: Write> ArchiveWriter<W> {
             trigrams_map: BTreeMap::new(),
             spatial_map: BTreeMap::new(),
             zstd_dict: None,
+            dna_repeat_dict: None,
+            dna_repeat_dict_used: false,
+            repeat_dict_decided,
             cur_batch: BatchBuilder::new(),
-            pending_blocks: Vec::with_capacity(wave_limit),
-            next_block_id: 0,
+            pending_items: Vec::with_capacity(wave_limit),
+            pending_seq_chunks: 0,
+            pending_bytes: 0,
             record_batch_count: 0,
             global_rec_id: 0,
             stream_accum: HashMap::new(),
@@ -188,6 +236,11 @@ impl<W: Write> ArchiveWriter<W> {
         let mut w = Self::new(writer, opts)?;
         w.dict = arch.dict.clone();
         w.zstd_dict = arch.zstd_dict_bytes().map(|s| s.to_vec());
+        if let Some(rd_seq) = arch.dna_repeat_dict_bytes()? {
+            w.dna_repeat_dict = Some(RepeatDict::build(rd_seq));
+            w.dna_repeat_dict_used = true;
+            w.repeat_dict_decided = true;
+        }
         w.copy_compatible_archive_verbatim(arch_path, &arch)?;
         Ok(w)
     }
@@ -200,15 +253,14 @@ impl<W: Write> ArchiveWriter<W> {
     ) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom};
         if !self.cur_batch.is_empty() {
-            let finished = std::mem::replace(&mut self.cur_batch, BatchBuilder::new()).finish();
-            self.pending_blocks.push(finished);
-            self.next_block_id += 1;
+            let batch = std::mem::replace(&mut self.cur_batch, BatchBuilder::new());
+            self.push_item(PendingItem::RecordBatch { batch })?;
             self.record_batch_count += 1;
         }
-        self.flush_wave()?;
+        self.flush_wave(true)?;
 
         let mut f = File::open(arch_path)?;
-        let block_id_offset = self.next_block_id;
+        let block_id_offset = self.index.blocks.len() as u32;
         let rec_id_offset = self.global_rec_id;
         let file_id_offset = self.manifest.files.len() as u32;
 
@@ -223,7 +275,6 @@ impl<W: Write> ArchiveWriter<W> {
                 offset,
                 len: bloc.len,
             });
-            self.next_block_id += 1;
             if buf.len() >= 5 && buf[4] == 0 {
                 self.record_batch_count += 1;
             }
@@ -379,12 +430,12 @@ impl<W: Write> ArchiveWriter<W> {
                 && (is_external_seq
                     || self.cur_batch.approx_bytes() + approx_add > RECORD_BATCH_TARGET_BYTES)
             {
-                let finished = std::mem::replace(&mut self.cur_batch, BatchBuilder::new()).finish();
-                self.push_block(finished)?;
+                let batch = std::mem::replace(&mut self.cur_batch, BatchBuilder::new());
+                self.push_item(PendingItem::RecordBatch { batch })?;
                 self.record_batch_count += 1;
             }
 
-            let block_id = self.next_block_id;
+            let block_id = self.index.blocks.len() as u32 + self.pending_items.len() as u32;
             let idx_in_block = self.cur_batch.record_count;
 
             if self.opts.index_mode == IndexMode::Compact && rec.features_fallback.is_none() {
@@ -436,24 +487,17 @@ impl<W: Write> ArchiveWriter<W> {
 
             let mut seq_chunks = Vec::new();
             if is_external_seq {
-                let finished = std::mem::replace(&mut self.cur_batch, BatchBuilder::new()).finish();
-                self.push_block(finished)?;
+                let batch = std::mem::replace(&mut self.cur_batch, BatchBuilder::new());
+                self.push_item(PendingItem::RecordBatch { batch })?;
                 self.record_batch_count += 1;
 
                 let seq = rec.sequence.as_ref().unwrap();
                 let mut offset_bp = 0usize;
                 for chunk in seq.residues.chunks(SEQ_CHUNK_SIZE) {
-                    let chunk_block_id = self.next_block_id;
-                    let enc = encode_residues(chunk);
-                    if enc.is_protein_5bit {
-                        self.incompat_flags |= incompat_flags::PROTEIN_5BIT_PACKING;
-                    }
-                    let mut packed = Vec::new();
-                    let mut side = Vec::new();
-                    serialize_encoded_dna(&enc, &mut packed, &mut side);
-                    self.push_block(RawBlock {
-                        kind: BlockKind::SeqChunk,
-                        streams: vec![(StreamId::SeqPacked, packed), (StreamId::SeqSide, side)],
+                    let chunk_block_id =
+                        self.index.blocks.len() as u32 + self.pending_items.len() as u32;
+                    self.push_item(PendingItem::SeqChunk {
+                        residues: chunk.to_vec(),
                     })?;
                     seq_chunks.push((chunk_block_id, (offset_bp + 1) as u64, chunk.len() as u64));
                     offset_bp += chunk.len();
@@ -500,31 +544,172 @@ impl<W: Write> ArchiveWriter<W> {
         Ok(())
     }
 
-    fn push_block(&mut self, block: RawBlock) -> Result<()> {
-        self.pending_blocks.push(block);
-        self.next_block_id += 1;
-        if self.pending_blocks.len() >= self.wave_limit {
-            self.flush_wave()?;
+    fn push_item(&mut self, item: PendingItem) -> Result<()> {
+        match &item {
+            PendingItem::SeqChunk { residues } => {
+                self.pending_seq_chunks += 1;
+                self.pending_bytes += residues.len();
+            }
+            PendingItem::RecordBatch { batch } => {
+                self.pending_bytes += batch.approx_bytes();
+            }
+        }
+        self.pending_items.push(item);
+
+        if !self.repeat_dict_decided {
+            if self.pending_seq_chunks >= 40 || self.pending_bytes >= 64 * 1024 * 1024 {
+                self.flush_wave(false)?;
+            }
+        } else if self.pending_items.len() >= self.wave_limit {
+            self.flush_wave(false)?;
         }
         Ok(())
     }
 
-    fn flush_wave(&mut self) -> Result<()> {
-        if self.pending_blocks.is_empty() {
+    fn flush_wave(&mut self, is_finishing: bool) -> Result<()> {
+        if self.pending_items.is_empty() {
             return Ok(());
         }
-        let blocks = std::mem::take(&mut self.pending_blocks);
-        for b in &blocks {
-            if b.streams.iter().any(|(sid, data)| {
-                *sid == StreamId::SeqSide && !data.is_empty() && (data[0] & 4) != 0
-            }) {
-                self.incompat_flags |= incompat_flags::PROTEIN_5BIT_PACKING;
+        if !self.repeat_dict_decided {
+            if !is_finishing
+                && self.pending_seq_chunks < 40
+                && self.pending_bytes < 64 * 1024 * 1024
+            {
+                return Ok(());
+            }
+            self.repeat_dict_decided = true;
+            if self.pending_seq_chunks >= 16 {
+                let sample_acgts: Vec<Vec<u8>> = run_with_threads(self.opts.threads, || {
+                    self.pending_items
+                        .par_iter()
+                        .filter_map(|it| match it {
+                            PendingItem::SeqChunk { residues, .. }
+                                if is_dna_candidate(residues) && residues.len() >= 16_384 =>
+                            {
+                                Some(split_dna_acgt(residues).1)
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                });
+                if sample_acgts.len() >= 16 {
+                    let dict_seq = RepeatDict::extract_from_chunks(&sample_acgts, 2_000_000);
+                    if dict_seq.len() >= 16_384 {
+                        self.dna_repeat_dict = Some(RepeatDict::build(dict_seq));
+                    }
+                }
             }
         }
+
+        let items = std::mem::take(&mut self.pending_items);
+        self.pending_seq_chunks = 0;
+        self.pending_bytes = 0;
+
+        let use_dna_lz = self.opts.use_dna_lz();
+        let level = self.opts.level;
+        let lz_cfg = if level >= 10 {
+            DnaLzConfig::balanced(level)
+        } else {
+            DnaLzConfig::fast()
+        };
+
+        let rdict_ref = self.dna_repeat_dict.as_ref();
+        let probe_level = level.min(3);
+
+        struct BuiltBlockOut {
+            rb: RawBlock,
+            used_p5: bool,
+            used_lz: bool,
+            used_rdict: bool,
+        }
+
+        let built: Vec<BuiltBlockOut> = run_with_threads(self.opts.threads, || {
+            items
+                .into_par_iter()
+                .map(|item| -> Result<BuiltBlockOut> {
+                    match item {
+                        PendingItem::SeqChunk { residues } => {
+                            let enc2 = encode_residues(&residues);
+                            let mut packed2 = Vec::new();
+                            let mut side2 = Vec::new();
+                            serialize_encoded_dna(&enc2, &mut packed2, &mut side2);
+
+                            let mut best_raw_block: Option<RawBlock> = None;
+                            let mut used_lz = false;
+                            let mut used_rdict = false;
+
+                            if use_dna_lz && is_dna_candidate(&residues) && residues.len() >= 16_384
+                            {
+                                let comp2_probe_len = zstd::bulk::compress(&packed2, probe_level)
+                                    .map(|c| c.len().min(packed2.len()))
+                                    .unwrap_or(packed2.len());
+                                let (du, acgt, nruns, cruns) = split_dna_acgt(&residues);
+                                let lz = encode_dna_lz(&acgt, rdict_ref, lz_cfg)?;
+                                if lz.len() < comp2_probe_len {
+                                    let used_d =
+                                        (lz[0] & crate::codec::dna_lz::LZ_FLAG_REPEAT_DICT) != 0;
+                                    let mut p = Vec::new();
+                                    let mut s = Vec::new();
+                                    serialize_dna_lz_entry(
+                                        residues.len(),
+                                        du,
+                                        &nruns,
+                                        &cruns,
+                                        &lz,
+                                        &mut p,
+                                        &mut s,
+                                    );
+                                    let mut rb = RawBlock::new(
+                                        BlockKind::SeqChunk,
+                                        vec![(StreamId::SeqPacked, p), (StreamId::SeqSide, s)],
+                                    );
+                                    rb.skip_zstd_streams = 1u16 << (StreamId::SeqPacked as u8);
+                                    best_raw_block = Some(rb);
+                                    used_lz = true;
+                                    used_rdict = used_d;
+                                }
+                            }
+
+                            let (rb, used_p5) = if let Some(b) = best_raw_block {
+                                (b, false)
+                            } else {
+                                (
+                                    RawBlock::new(
+                                        BlockKind::SeqChunk,
+                                        vec![
+                                            (StreamId::SeqPacked, packed2),
+                                            (StreamId::SeqSide, side2),
+                                        ],
+                                    ),
+                                    enc2.is_protein_5bit,
+                                )
+                            };
+                            Ok(BuiltBlockOut {
+                                rb,
+                                used_p5,
+                                used_lz,
+                                used_rdict,
+                            })
+                        }
+                        PendingItem::RecordBatch { batch } => {
+                            let force_raw = batch.should_use_byte_aligned_seq();
+                            let (rb, used_p5) = batch.finish(force_raw);
+                            Ok(BuiltBlockOut {
+                                rb,
+                                used_p5,
+                                used_lz: false,
+                                used_rdict: false,
+                            })
+                        }
+                    }
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+
         if self.opts.train_dict && self.zstd_dict.is_none() {
-            let samples: Vec<&[u8]> = blocks
+            let samples: Vec<&[u8]> = built
                 .iter()
-                .flat_map(|b| b.streams.iter().map(|(_, d)| d.as_slice()))
+                .flat_map(|b| b.rb.streams.iter().map(|(_, d)| d.as_slice()))
                 .filter(|d| d.len() >= 64)
                 .collect();
             if samples.len() >= 4
@@ -535,15 +720,26 @@ impl<W: Write> ArchiveWriter<W> {
                 self.incompat_flags |= incompat_flags::ZSTD_DICT_STREAMS;
             }
         }
-        let level = self.opts.level;
+
         let dict_ref = self.zstd_dict.as_deref();
-        let compressed = run_with_threads(self.opts.threads, || {
-            blocks
-                .par_iter()
-                .map(|b| compress_block_with_dict(b, level, dict_ref))
-                .collect::<Result<Vec<_>>>()
-        })?;
-        for cb in compressed {
+        let compressed: Vec<crate::container::block::CompressedBlock> =
+            run_with_threads(self.opts.threads, || {
+                built
+                    .par_iter()
+                    .map(|b| compress_block_with_dict(&b.rb, level, dict_ref))
+                    .collect::<Result<Vec<_>>>()
+            })?;
+
+        for (out, cb) in built.into_iter().zip(compressed) {
+            if out.used_p5 {
+                self.incompat_flags |= incompat_flags::PROTEIN_5BIT_PACKING;
+            }
+            if out.used_lz {
+                self.incompat_flags |= incompat_flags::DNA_LZ_CODEC;
+            }
+            if out.used_rdict {
+                self.dna_repeat_dict_used = true;
+            }
             let offset = self.bytes_written;
             let len = cb.encoded_bytes.len() as u64;
             self.index.blocks.push(BlockLocation { offset, len });
@@ -595,20 +791,11 @@ impl<W: Write> ArchiveWriter<W> {
 
     pub fn finish(mut self) -> Result<ArchiveManifest> {
         if !self.cur_batch.is_empty() {
-            let finished = std::mem::replace(&mut self.cur_batch, BatchBuilder::new()).finish();
-            self.pending_blocks.push(finished);
-            self.next_block_id += 1;
+            let batch = std::mem::replace(&mut self.cur_batch, BatchBuilder::new());
+            self.push_item(PendingItem::RecordBatch { batch })?;
             self.record_batch_count += 1;
         }
-        // Check if any inline sequences in pending blocks used 5-bit protein packing
-        for b in &self.pending_blocks {
-            if b.streams.iter().any(|(sid, data)| {
-                *sid == StreamId::SeqSide && !data.is_empty() && (data[0] & 4) != 0
-            }) {
-                self.incompat_flags |= incompat_flags::PROTEIN_5BIT_PACKING;
-            }
-        }
-        self.flush_wave()?;
+        self.flush_wave(true)?;
 
         self.index.build_acc_map();
 
@@ -649,6 +836,14 @@ impl<W: Write> ArchiveWriter<W> {
         let exts = std::mem::take(&mut self.extension_sections);
         for ext in exts {
             self.write_section(ext.id, &ext.raw, ext.compress, &mut entries)?;
+        }
+
+        // 2b. Lazy DNA RepeatDict section (loaded on demand when decoding DNA-LZ blocks)
+        if self.dna_repeat_dict_used
+            && let Some(rdict) = self.dna_repeat_dict.take()
+        {
+            let rd_raw = serialize_repeat_dict(&rdict.seq);
+            self.write_section(section_id::DNA_REPEAT_DICT, &rd_raw, true, &mut entries)?;
         }
 
         // 3. Eager sections LAST (contiguous right before SectionDirectory + 32B Trailer)
@@ -798,27 +993,31 @@ impl BatchBuilder {
             + self.fallback.len()
     }
 
-    fn finish(self) -> RawBlock {
+    fn finish(self, force_raw: bool) -> (RawBlock, bool) {
         let mut hdr = Vec::with_capacity(self.headers.len() + 5);
         write_uvarint(self.record_count as u64, &mut hdr);
         hdr.extend_from_slice(&self.headers);
 
-        let force_raw = self.should_use_byte_aligned_seq();
         let fstreams = self.features.finish();
         let mut seq_packed = Vec::new();
         let mut seq_side = self.external_seq_side;
+        let mut used_p5 = false;
+
         for entry in &self.inline_seqs {
             seq_side.push(entry.header_tag);
             if entry.header_tag == 2 {
                 write_bytes(&entry.explicit_header, &mut seq_side);
             }
             let enc = encode_residues_with_mode(&entry.residues, force_raw);
+            if enc.is_protein_5bit {
+                used_p5 = true;
+            }
             serialize_encoded_dna(&enc, &mut seq_packed, &mut seq_side);
         }
 
-        RawBlock {
-            kind: BlockKind::RecordBatch,
-            streams: vec![
+        let rb = RawBlock::new(
+            BlockKind::RecordBatch,
+            vec![
                 (StreamId::Headers, hdr),
                 (StreamId::FeatKeys, fstreams.feat_keys),
                 (StreamId::Locations, fstreams.locations),
@@ -832,7 +1031,8 @@ impl BatchBuilder {
                 (StreamId::SeqSide, seq_side),
                 (StreamId::Fallback, self.fallback),
             ],
-        }
+        );
+        (rb, used_p5)
     }
 
     fn should_use_byte_aligned_seq(&self) -> bool {

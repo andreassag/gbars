@@ -1,3 +1,4 @@
+use gbars_core::codec::dna_lz::DnaCodecMode;
 use gbars_core::container::DEFAULT_ZSTD_LEVEL;
 use gbars_core::container::index::IndexMode;
 use gbars_core::container::ops::{append_to_archive, merge_archives, repack_archive};
@@ -659,8 +660,19 @@ fn parse_index_mode(mode: &str) -> PyResult<IndexMode> {
     }
 }
 
+fn parse_dna_codec(codec: &str) -> PyResult<DnaCodecMode> {
+    match codec {
+        "auto" => Ok(DnaCodecMode::Auto),
+        "2bit" => Ok(DnaCodecMode::TwoBit),
+        "lz" => Ok(DnaCodecMode::DnaLz),
+        other => Err(PyValueError::new_err(format!(
+            "invalid dna_codec '{other}', expected 'auto', '2bit', or 'lz'"
+        ))),
+    }
+}
+
 #[pyfunction]
-#[pyo3(signature = (inputs, dst, level=DEFAULT_ZSTD_LEVEL, threads=0, index_mode="compact", index_qualifiers=None, train_dict=false))]
+#[pyo3(signature = (inputs, dst, level=DEFAULT_ZSTD_LEVEL, threads=0, index_mode="compact", index_qualifiers=None, train_dict=false, dna_codec="auto", repeat_dict=None))]
 #[allow(clippy::too_many_arguments)]
 fn compress_archive(
     py: Python<'_>,
@@ -671,15 +683,22 @@ fn compress_archive(
     index_mode: &str,
     index_qualifiers: Option<Vec<String>>,
     train_dict: bool,
+    dna_codec: &str,
+    repeat_dict: Option<bool>,
 ) -> PyResult<()> {
     let mode = parse_index_mode(index_mode)?;
+    let dcodec = parse_dna_codec(dna_codec)?;
     py.detach(move || {
-        let opts = CompressOptions::new()
+        let mut opts = CompressOptions::new()
             .with_level(level)
             .with_threads(threads)
             .with_index_mode(mode)
             .with_index_qualifiers(index_qualifiers.unwrap_or_default())
-            .with_train_dict(train_dict);
+            .with_train_dict(train_dict)
+            .with_dna_codec(dcodec);
+        if let Some(rd) = repeat_dict {
+            opts = opts.with_repeat_dict(rd);
+        }
         let dest = Path::new(&dst);
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
@@ -792,7 +811,8 @@ fn append_archive_py(
 }
 
 #[pyfunction]
-#[pyo3(signature = (src, dst=None, level=DEFAULT_ZSTD_LEVEL, threads=0, index_mode="compact", train_dict=false))]
+#[pyo3(signature = (src, dst=None, level=DEFAULT_ZSTD_LEVEL, threads=0, index_mode="compact", train_dict=false, dna_codec="auto", repeat_dict=None))]
+#[allow(clippy::too_many_arguments)]
 fn repack_archive_py(
     py: Python<'_>,
     src: String,
@@ -801,14 +821,21 @@ fn repack_archive_py(
     threads: usize,
     index_mode: &str,
     train_dict: bool,
+    dna_codec: &str,
+    repeat_dict: Option<bool>,
 ) -> PyResult<()> {
     let mode = parse_index_mode(index_mode)?;
+    let dcodec = parse_dna_codec(dna_codec)?;
     py.detach(move || {
-        let opts = CompressOptions::new()
+        let mut opts = CompressOptions::new()
             .with_level(level)
             .with_threads(threads)
             .with_index_mode(mode)
-            .with_train_dict(train_dict);
+            .with_train_dict(train_dict)
+            .with_dna_codec(dcodec);
+        if let Some(rd) = repeat_dict {
+            opts = opts.with_repeat_dict(rd);
+        }
         let src_path = PathBuf::from(&src);
         let out_path = dst.map(PathBuf::from).unwrap_or_else(|| src_path.clone());
         repack_archive(&src_path, &out_path, &opts)

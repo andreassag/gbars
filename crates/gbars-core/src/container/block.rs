@@ -7,6 +7,19 @@ use std::collections::HashMap;
 pub struct RawBlock {
     pub kind: BlockKind,
     pub streams: Vec<(StreamId, Vec<u8>)>,
+    /// Bitmask of `(1 << stream_id_u8)` for streams that are already self-compressed
+    /// (e.g., `DNA-LZ` in `SeqPacked`) and should be stored as `StreamCodec::Raw`.
+    pub skip_zstd_streams: u16,
+}
+
+impl RawBlock {
+    pub fn new(kind: BlockKind, streams: Vec<(StreamId, Vec<u8>)>) -> Self {
+        Self {
+            kind,
+            streams,
+            skip_zstd_streams: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -35,14 +48,20 @@ pub fn compress_block_with_dict(
         hasher.update(&[*sid as u8]);
         hasher.update(raw);
         let stream_xxh3_32 = xxhash_rust::xxh3::xxh3_64(raw) as u32;
-        let compressed = zstd::bulk::compress(raw, level)
-            .map_err(|e| GbarsError::InvalidArchive(format!("zstd compress failed: {e}")))?;
-        let mut best = if compressed.len() < raw.len() {
-            (StreamCodec::Zstd, compressed)
-        } else {
+        let skip_zstd = (block.skip_zstd_streams & (1u16 << (*sid as u8))) != 0;
+        let mut best = if skip_zstd {
             (StreamCodec::Raw, raw.clone())
+        } else {
+            let compressed = zstd::bulk::compress(raw, level)
+                .map_err(|e| GbarsError::InvalidArchive(format!("zstd compress failed: {e}")))?;
+            if compressed.len() < raw.len() {
+                (StreamCodec::Zstd, compressed)
+            } else {
+                (StreamCodec::Raw, raw.clone())
+            }
         };
-        if let Some(d) = dict
+        if !skip_zstd
+            && let Some(d) = dict
             && let Ok(mut comp) = zstd::bulk::Compressor::with_dictionary(level, d)
             && let Ok(dict_comp) = comp.compress(raw)
             && dict_comp.len() < best.1.len()

@@ -42,13 +42,15 @@ pub mod incompat_flags {
     pub const ZSTD_DICT_STREAMS: u32 = 1 << 0;
     pub const PROTEIN_5BIT_PACKING: u32 = 1 << 1;
     pub const UNIPROT_FORMAT: u32 = 1 << 2;
+    pub const DNA_LZ_CODEC: u32 = 1 << 3;
 
     // Official addon bits (16..=23)
     pub const BLOCK_ENCRYPTION_AEAD: u32 = 1 << 16;
     pub const REF_DELTA_CODEC: u32 = 1 << 17;
 
     /// Bitmask of incompatible features supported by this build of `gbars-core`.
-    pub const SUPPORTED_MASK: u32 = ZSTD_DICT_STREAMS | PROTEIN_5BIT_PACKING | UNIPROT_FORMAT;
+    pub const SUPPORTED_MASK: u32 =
+        ZSTD_DICT_STREAMS | PROTEIN_5BIT_PACKING | UNIPROT_FORMAT | DNA_LZ_CODEC;
 
     pub fn describe_unknown(unknown: u32) -> String {
         let mut names = Vec::new();
@@ -61,6 +63,9 @@ pub mod incompat_flags {
         if (unknown & UNIPROT_FORMAT) != 0 {
             names.push("UNIPROT_FORMAT");
         }
+        if (unknown & DNA_LZ_CODEC) != 0 {
+            names.push("DNA_LZ_CODEC");
+        }
         if (unknown & BLOCK_ENCRYPTION_AEAD) != 0 {
             names.push("BLOCK_ENCRYPTION_AEAD (requires gbars-compliance)");
         }
@@ -70,6 +75,7 @@ pub mod incompat_flags {
         let known_bits = ZSTD_DICT_STREAMS
             | PROTEIN_5BIT_PACKING
             | UNIPROT_FORMAT
+            | DNA_LZ_CODEC
             | BLOCK_ENCRYPTION_AEAD
             | REF_DELTA_CODEC;
         let other = unknown & !known_bits;
@@ -92,6 +98,7 @@ pub mod section_id {
     pub const QUERY_INDEX: u16 = 0x0004;
     pub const SPATIAL_INDEX: u16 = 0x0005;
     pub const ZSTD_DICT: u16 = 0x0006;
+    pub const DNA_REPEAT_DICT: u16 = 0x0007;
 
     pub const EXTENSION_START: u16 = 0x8000;
 }

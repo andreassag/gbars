@@ -121,9 +121,11 @@ gbars compress [OPTIONS] <INPUTS>...
 | `--no-index` | off | Shorthand for `--index-mode none`. Slightly smaller archives, slower searches. |
 | `--index-qualifier <NAME>` | none | Add an extra qualifier name to the search index. Repeat the flag for multiple qualifiers. |
 | `--train-dict` | off | Train a compression dictionary on the input. Most helpful for archives with many small records. |
+| `--dna-codec <auto\|2bit\|lz>` | `auto` | DNA sequence codec (`auto` uses `2bit` for `--level <= 9` and `lz` for `--level >= 10`). |
+| `--no-repeat-dict` | off | Disable the automatic 2 Mbp DNA repeat dictionary when using `lz`. |
 
-!!! tip "Choosing a compression level"
-    The default level **`19`** gives the smallest archives for long-term storage. For fast temporary compression or quick pipeline steps, **`-l 3`** is roughly 2–4x faster while still staying much smaller than `gzip -6`.
+!!! tip "Choosing a compression level & DNA codec"
+    The default level **`19`** automatically enables self-contained `DNA-LZ` + repeat dictionary compression for the smallest archives (and produces identical `.gbp` output whether writing to a file path or streaming via `-c`/`-o -`). For fast temporary compression or quick pipeline steps, **`-l 3`** uses fast 2-bit packing and is roughly 2–4x faster while still staying much smaller than `gzip -6`.
 
 ---
 
@@ -309,7 +311,7 @@ gbars info [OPTIONS] <INPUT>
 
 | Option | Default | Description |
 |---|---|---|
-| `-v, --verbose` | off | Also print index mode, indexed qualifiers, format flags, extension sections, and per-stream byte totals. |
+| `-v, --verbose` | off | Also print index mode, indexed qualifiers, format flags, extension sections, DNA repeat dictionary stats (if present), and per-stream byte totals. |
 | `--json` | off | Print machine-readable JSON output. |
 
 ```bash
@@ -360,6 +362,8 @@ gbars merge [OPTIONS] -o <OUTPUT.gbp> <INPUTS>...
 | `-l, --level <1-22>` | `19` | Compression level for any blocks/metadata that need encoding. |
 | `-T, --threads <N>` | auto (`0`) | Number of worker threads. Overrides `GBARS_THREADS`. |
 | `--index-mode <compact\|none>` | `compact` | Search index mode for the merged archive. |
+| `--dna-codec <auto\|2bit\|lz>` | `auto` | DNA sequence codec if any incompatible blocks need re-encoding (`auto` uses `2bit` for `--level <= 9` and `lz` for `--level >= 10`). |
+| `--no-repeat-dict` | off | Disable the automatic 2 Mbp DNA repeat dictionary when re-encoding with `lz`. |
 
 ```bash
 gbars merge batch1.gbp batch2.gbp batch3.gbp -o all_samples.gbp
@@ -408,6 +412,8 @@ gbars repack [OPTIONS] <INPUT.gbp>
 | `-T, --threads <N>` | auto (`0`) | Number of worker threads. Overrides `GBARS_THREADS`. |
 | `--train-dict` | off | Train a compression dictionary on the archive's streams. |
 | `--index-mode <compact\|none>` | `compact` | Search index mode for the repacked archive. |
+| `--dna-codec <auto\|2bit\|lz>` | `auto` | DNA sequence codec (`auto` uses `2bit` for `--level <= 9` and `lz` for `--level >= 10`). |
+| `--no-repeat-dict` | off | Disable the automatic 2 Mbp DNA repeat dictionary when using `lz`. |
 
 ```bash
 gbars repack fast.gbp -o small.gbp --level 19 --train-dict

@@ -237,3 +237,16 @@ def test_m2_exports_queries_and_merge_append_repack(tmp_path: Path) -> None:
     with gbars.open(repacked) as arch_final:
         arch_final.verify()
         assert arch_final.info()["file_count"] == 3
+
+    lz_gbp = tmp_path / "lz_opts.gbp"
+    lz_repacked = tmp_path / "lz_repacked.gbp"
+    gbars.compress(
+        FIXTURES / "NC_045512.2.gb",
+        lz_gbp,
+        level=19,
+        dna_codec="lz",
+        repeat_dict=False,
+    )
+    gbars.repack(lz_gbp, lz_repacked, level=3, dna_codec="2bit")
+    with gbars.open(lz_repacked) as arch_lz:
+        arch_lz.verify()

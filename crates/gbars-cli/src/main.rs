@@ -1,4 +1,5 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use gbars_core::codec::dna_lz::DnaCodecMode;
 use gbars_core::container::index::IndexMode;
 use gbars_core::container::ops::{append_to_archive, merge_archives, repack_archive};
 use gbars_core::container::reader::Archive;
@@ -76,6 +77,25 @@ impl From<IndexModeArg> for IndexMode {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum, Default)]
+enum DnaCodecArg {
+    #[default]
+    Auto,
+    #[value(name = "2bit")]
+    TwoBit,
+    Lz,
+}
+
+impl From<DnaCodecArg> for DnaCodecMode {
+    fn from(m: DnaCodecArg) -> Self {
+        match m {
+            DnaCodecArg::Auto => DnaCodecMode::Auto,
+            DnaCodecArg::TwoBit => DnaCodecMode::TwoBit,
+            DnaCodecArg::Lz => DnaCodecMode::DnaLz,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Compress one or more GenBank/EMBL files (or .gz / stdin '-') into .gbp archive(s)
@@ -113,6 +133,12 @@ enum Commands {
         /// Train a zstd dictionary on stream samples for small-record archives
         #[arg(long = "train-dict")]
         train_dict: bool,
+        /// DNA sequence codec (auto: 2bit for level <= 9, lz for level >= 10)
+        #[arg(long = "dna-codec", value_enum, default_value_t = DnaCodecArg::Auto)]
+        dna_codec: DnaCodecArg,
+        /// Disable the automatic 2 Mbp DNA repeat dictionary
+        #[arg(long = "no-repeat-dict")]
+        no_repeat_dict: bool,
     },
     /// Decompress one or more .gbp archives back to exact original byte-for-byte files
     Decompress {
@@ -232,6 +258,12 @@ enum Commands {
         /// Query index mode stored in the archive footer
         #[arg(long = "index-mode", value_enum, default_value_t = IndexModeArg::Compact)]
         index_mode: IndexModeArg,
+        /// DNA sequence codec (auto: 2bit for level <= 9, lz for level >= 10)
+        #[arg(long = "dna-codec", value_enum, default_value_t = DnaCodecArg::Auto)]
+        dna_codec: DnaCodecArg,
+        /// Disable the automatic 2 Mbp DNA repeat dictionary
+        #[arg(long = "no-repeat-dict")]
+        no_repeat_dict: bool,
     },
     /// Append new flat files to an existing .gbp archive without recompressing existing blocks
     Append {
@@ -275,6 +307,12 @@ enum Commands {
         /// Query index mode stored in the archive footer
         #[arg(long = "index-mode", value_enum, default_value_t = IndexModeArg::Compact)]
         index_mode: IndexModeArg,
+        /// DNA sequence codec (auto: 2bit for level <= 9, lz for level >= 10)
+        #[arg(long = "dna-codec", value_enum, default_value_t = DnaCodecArg::Auto)]
+        dna_codec: DnaCodecArg,
+        /// Disable the automatic 2 Mbp DNA repeat dictionary
+        #[arg(long = "no-repeat-dict")]
+        no_repeat_dict: bool,
     },
     /// Generate shell completion scripts for bash, zsh, fish, elvish, or powershell
     Completions {
@@ -329,6 +367,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             no_index,
             index_qualifiers,
             train_dict,
+            dna_codec,
+            no_repeat_dict,
         } => {
             let threads = resolve_threads(threads)?;
             let eff_index_mode = if no_index {
@@ -336,12 +376,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 index_mode.into()
             };
-            let opts = CompressOptions::new()
+            let mut opts = CompressOptions::new()
                 .with_level(level)
                 .with_threads(threads)
                 .with_index_mode(eff_index_mode)
                 .with_index_qualifiers(index_qualifiers)
-                .with_train_dict(train_dict);
+                .with_train_dict(train_dict)
+                .with_dna_codec(dna_codec.into());
+            if no_repeat_dict {
+                opts = opts.with_repeat_dict(false);
+            }
             let to_stdout = stdout || output.as_deref() == Some("-");
             let eff_keep = keep || to_stdout;
 
@@ -756,6 +800,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     let ids: Vec<String> = exts.iter().map(|e| format!("0x{:04x}", e.id)).collect();
                     println!("Extension sections: {}", ids.join(", "));
                 }
+                if let Some(rd) = arch.dna_repeat_dict_section() {
+                    println!(
+                        "DNA repeat dictionary: comp={} raw={}",
+                        rd.comp_len, rd.raw_len
+                    );
+                }
                 println!("Per-stream compressed breakdown:");
                 for &(sid, raw, comp) in &arch.manifest.stream_totals {
                     let name = StreamId::from_u8(sid).map(|s| s.name()).unwrap_or("?");
@@ -801,14 +851,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             level,
             threads,
             index_mode,
+            dna_codec,
+            no_repeat_dict,
         } => {
             let threads = resolve_threads(threads)?;
             let out_path = PathBuf::from(&output);
             ensure_overwrite_allowed(&out_path, force)?;
-            let opts = CompressOptions::new()
+            let mut opts = CompressOptions::new()
                 .with_level(level)
                 .with_threads(threads)
-                .with_index_mode(index_mode.into());
+                .with_index_mode(index_mode.into())
+                .with_dna_codec(dna_codec.into());
+            if no_repeat_dict {
+                opts = opts.with_repeat_dict(false);
+            }
             let paths: Vec<PathBuf> = inputs.iter().map(PathBuf::from).collect();
             let refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
             merge_archives(&refs, &out_path, &opts)?;
@@ -845,6 +901,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             threads,
             train_dict,
             index_mode,
+            dna_codec,
+            no_repeat_dict,
         } => {
             let threads = resolve_threads(threads)?;
             let in_path = PathBuf::from(&input);
@@ -852,11 +910,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if out_path != in_path {
                 ensure_overwrite_allowed(&out_path, force)?;
             }
-            let opts = CompressOptions::new()
+            let mut opts = CompressOptions::new()
                 .with_level(level)
                 .with_threads(threads)
                 .with_train_dict(train_dict)
-                .with_index_mode(index_mode.into());
+                .with_index_mode(index_mode.into())
+                .with_dna_codec(dna_codec.into());
+            if no_repeat_dict {
+                opts = opts.with_repeat_dict(false);
+            }
             repack_archive(&in_path, &out_path, &opts)?;
         }
         Commands::Completions { shell } => {

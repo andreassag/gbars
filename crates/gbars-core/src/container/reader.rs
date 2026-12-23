@@ -1,4 +1,7 @@
-use crate::codec::dna::deserialize_encoded_dna;
+use crate::codec::dna::deserialize_encoded_dna_with_lz;
+use crate::codec::dna_lz::{
+    LZ_FLAG_REPEAT_DICT, decode_dna_lz, deserialize_repeat_dict, peek_dna_lz_header,
+};
 use crate::codec::features::{
     FeatureBatchDecoder, FeatureStreams, PendingTranslation, PendingTranslationList,
 };
@@ -56,6 +59,7 @@ pub struct Archive {
     pub incompat_flags: u32,
     directory: SectionDirectory,
     zstd_dict: Option<Vec<u8>>,
+    dna_repeat_dict: OnceLock<Option<Vec<u8>>>,
     query_index: OnceLock<QueryIndex>,
     spatial_index: OnceLock<SpatialIndex>,
 }
@@ -217,9 +221,33 @@ impl Archive {
             incompat_flags,
             directory,
             zstd_dict,
+            dna_repeat_dict: OnceLock::new(),
             query_index: OnceLock::new(),
             spatial_index: OnceLock::new(),
         })
+    }
+
+    pub fn dna_repeat_dict_section(&self) -> Option<&SectionEntry> {
+        self.directory.find(section_id::DNA_REPEAT_DICT)
+    }
+
+    fn load_dna_repeat_dict(&self) -> Result<Option<&[u8]>> {
+        if let Some(d) = self.dna_repeat_dict.get() {
+            return Ok(d.as_deref());
+        }
+        let loaded = if let Some(entry) = self.directory.find(section_id::DNA_REPEAT_DICT) {
+            let raw = self.reader.read_range(entry.offset, entry.comp_len)?;
+            let decoded = decode_section_payload(entry, &raw)?;
+            Some(deserialize_repeat_dict(&decoded)?)
+        } else {
+            None
+        };
+        let _ = self.dna_repeat_dict.set(loaded);
+        Ok(self.dna_repeat_dict.get().unwrap().as_deref())
+    }
+
+    pub(crate) fn dna_repeat_dict_bytes(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.load_dna_repeat_dict()?.map(|s| s.to_vec()))
     }
 
     pub fn extension_sections(&self) -> Vec<&SectionEntry> {
@@ -720,6 +748,7 @@ impl Archive {
     }
 
     #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn decode_record_batch_from_streams(
         &self,
         block_id: u32,
@@ -928,7 +957,7 @@ impl Archive {
                             })
                         }
                     } else {
-                        let res = deserialize_encoded_dna(
+                        let res = self.decode_dna_stream_entry(
                             &seq_packed,
                             &mut sp_pos,
                             &seq_side,
@@ -1010,6 +1039,30 @@ impl Archive {
         Ok((out, shared_chunk_cache.into_inner()))
     }
 
+    fn decode_dna_stream_entry(
+        &self,
+        packed_data: &[u8],
+        packed_pos: &mut usize,
+        side_data: &[u8],
+        side_pos: &mut usize,
+    ) -> Result<Vec<u8>> {
+        deserialize_encoded_dna_with_lz(
+            packed_data,
+            packed_pos,
+            side_data,
+            side_pos,
+            |lz_payload, expected_acgt| {
+                let hdr = peek_dna_lz_header(lz_payload)?;
+                let rdict = if (hdr.lz_flags & LZ_FLAG_REPEAT_DICT) != 0 {
+                    self.load_dna_repeat_dict()?
+                } else {
+                    None
+                };
+                decode_dna_lz(lz_payload, expected_acgt, rdict)
+            },
+        )
+    }
+
     fn decode_seq_chunk_bytes(&self, block_id: u32, block_bytes: &[u8]) -> Result<Vec<u8>> {
         let (_kind, streams_map) = decompress_block_with_dict(
             block_bytes,
@@ -1022,7 +1075,7 @@ impl Archive {
         let side = streams_map.get(&StreamId::SeqSide).unwrap_or(&empty);
         let mut pp = 0;
         let mut sp = 0;
-        deserialize_encoded_dna(packed, &mut pp, side, &mut sp)
+        self.decode_dna_stream_entry(packed, &mut pp, side, &mut sp)
     }
 
     pub fn decode_seq_chunk(&self, block_id: u32) -> Result<Vec<u8>> {

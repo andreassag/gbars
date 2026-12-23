@@ -683,3 +683,115 @@ fn large_assemblies_streaming_roundtrip() {
         }
     }
 }
+
+#[test]
+fn dna_lz_repeat_dict_merge_append_repack_and_train_dict() {
+    use gbars_core::codec::dna_lz::DnaCodecMode;
+    use gbars_core::container::incompat_flags;
+    use gbars_core::container::ops::{append_to_archive, merge_archives, repack_archive};
+    use gbars_core::container::writer::{ArchiveWriter, CompressOptions};
+    use gbars_core::io::extract_insdc_suffix;
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Build repetitive 2.5 Mbp DNA so DNA-LZ beats 2-bit+zstd and sets DNA_LZ_CODEC
+    let mut motif = Vec::with_capacity(10_000);
+    for i in 0..10_000usize {
+        motif.push(b"acgt"[((i * 1103515245 + 12345) >> 16) & 3]);
+    }
+    let mut seq1 = Vec::with_capacity(2_500_000);
+    for k in 0..250usize {
+        let mut copy = motif.clone();
+        copy[(k * 37) % 10_000] = b"tgca"[k & 3];
+        seq1.extend_from_slice(&copy);
+    }
+    let mut alt_seq = seq1[100_000..300_000].to_vec();
+    alt_seq[50_000] = b't';
+    alt_seq[120_000] = b'g';
+
+    let make_gb = |acc: &str, s: &[u8]| -> Vec<u8> {
+        let mut out = format!(
+            "LOCUS       {acc}          {} bp    DNA     linear   CON 01-JAN-2026\n\
+             DEFINITION  Synthetic test.\n\
+             ACCESSION   {acc}\n\
+             VERSION     {acc}.1\n\
+             FEATURES             Location/Qualifiers\n\
+             ORIGIN      \n",
+            s.len()
+        )
+        .into_bytes();
+        for (idx, chunk) in s.chunks(60).enumerate() {
+            let pos = idx * 60 + 1;
+            out.extend_from_slice(format!("{pos:>9}").as_bytes());
+            for sub in chunk.chunks(10) {
+                out.push(b' ');
+                out.extend_from_slice(sub);
+            }
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b"//\n");
+        out
+    };
+
+    let f1 = tmp.path().join("pri.gb");
+    let f2 = tmp.path().join("alt.gb");
+    std::fs::write(&f1, make_gb("NC_SYNTH1", &seq1)).unwrap();
+    std::fs::write(&f2, make_gb("NT_SYNTH2", &alt_seq)).unwrap();
+
+    let gbp = tmp.path().join("dnalz.gbp");
+    let opts = CompressOptions::new()
+        .with_level(19)
+        .with_dna_codec(DnaCodecMode::DnaLz)
+        .with_repeat_dict(false);
+    {
+        let file = std::fs::File::create(&gbp).unwrap();
+        let bw = std::io::BufWriter::new(file);
+        let mut w = ArchiveWriter::new(bw, opts.clone()).unwrap();
+        w.add_file_path(&f1, Some(extract_insdc_suffix("pri.gb")))
+            .unwrap();
+        w.add_file_path(&f2, Some(extract_insdc_suffix("alt.gb")))
+            .unwrap();
+        w.finish().unwrap();
+    }
+
+    // Verify file-backed and in-memory Vec<u8> output produce byte-identical archives
+    let mut mem_buf = Vec::new();
+    {
+        let mut w = ArchiveWriter::new(&mut mem_buf, opts.clone()).unwrap();
+        w.add_file_path(&f1, Some(extract_insdc_suffix("pri.gb")))
+            .unwrap();
+        w.add_file_path(&f2, Some(extract_insdc_suffix("alt.gb")))
+            .unwrap();
+        w.finish().unwrap();
+    }
+    assert_eq!(std::fs::read(&gbp).unwrap(), mem_buf);
+
+    let arch = Archive::open(&gbp).unwrap();
+    assert_ne!(arch.incompat_flags & incompat_flags::DNA_LZ_CODEC, 0);
+    assert_eq!(arch.incompat_flags & !incompat_flags::SUPPORTED_MASK, 0);
+    arch.verify(0).unwrap();
+    let sliced = arch.fetch("NT_SYNTH2", Some(10_000), Some(20_000)).unwrap();
+    assert_eq!(sliced.sequence_len(), 10_001);
+
+    // Merge, append, and repack with train_dict=true
+    let extra = tmp.path().join("extra.gb");
+    std::fs::write(&extra, make_gb("NT_SYNTH3", &alt_seq[..50_000])).unwrap();
+    let merged = tmp.path().join("merged.gbp");
+    merge_archives(&[gbp.as_path(), gbp.as_path()], &merged, &opts).unwrap();
+    Archive::open(&merged).unwrap().verify(0).unwrap();
+
+    append_to_archive(
+        &merged,
+        &[(extra.as_path(), Some("gb".to_string()))],
+        &merged,
+        &opts,
+    )
+    .unwrap();
+    Archive::open(&merged).unwrap().verify(0).unwrap();
+
+    let repacked = tmp.path().join("repacked.gbp");
+    let td_opts = CompressOptions::new().with_level(3).with_train_dict(true);
+    repack_archive(&merged, &repacked, &td_opts).unwrap();
+    let r_arch = Archive::open(&repacked).unwrap();
+    assert_ne!(r_arch.incompat_flags & incompat_flags::ZSTD_DICT_STREAMS, 0);
+    r_arch.verify(0).unwrap();
+}

@@ -36,10 +36,23 @@ pub fn merge_archives(
         let out_file = File::create(&tmp)?;
         let bw = BufWriter::with_capacity(256 * 1024, out_file);
         let mut writer = ArchiveWriter::from_existing_archive(inputs[0], bw, opts.clone())?;
+        let base_rdict_sec = Archive::open(inputs[0])?
+            .dna_repeat_dict_section()
+            .map(|e| (e.raw_len, e.raw_xxh3_64));
 
         for path in &inputs[1..] {
             let arch = Archive::open(path)?;
-            let dict_compatible = arch.dict.symbols.extra_feat_keys().is_empty()
+            let rdict_compatible = match (
+                base_rdict_sec,
+                arch.dna_repeat_dict_section()
+                    .map(|e| (e.raw_len, e.raw_xxh3_64)),
+            ) {
+                (_, None) => true,
+                (Some(a), Some(b)) => a == b,
+                (None, Some(_)) => false,
+            };
+            let dict_compatible = rdict_compatible
+                && arch.dict.symbols.extra_feat_keys().is_empty()
                 && arch.dict.symbols.extra_qual_keys().is_empty()
                 && arch.dict.paragraphs.is_empty()
                 && (arch.incompat_flags & incompat_flags::ZSTD_DICT_STREAMS) == 0;

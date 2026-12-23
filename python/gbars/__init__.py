@@ -104,8 +104,23 @@ def compress(
     index_mode: str = "compact",
     index_qualifiers: Sequence[str] | None = None,
     train_dict: bool = False,
+    dna_codec: str = "auto",
+    repeat_dict: bool | None = None,
 ) -> None:
-    """Compress one or more GenBank/EMBL/UniProt files into a `.gbp` archive."""
+    """Compress one or more GenBank/EMBL/UniProt files into a `.gbp` archive.
+
+    Args:
+        src: Input file path or sequence of file paths.
+        dst: Destination `.gbp` archive path.
+        level: Zstd compression level (`1`–`22`, default `19`).
+        threads: Worker threads (`0` = auto-detect CPU cores).
+        index_mode: Search index mode (`"compact"` or `"none"`).
+        index_qualifiers: Optional extra qualifier names to index.
+        train_dict: Train a zstd dictionary across streams (useful for many small records).
+        dna_codec: DNA codec (`"auto"`, `"2bit"`, or `"lz"`). `"auto"` enables `"lz"` at
+            `level >= 10`.
+        repeat_dict: Control the 2 Mbp DNA repeat dictionary (`None` follows `dna_codec`).
+    """
     if isinstance(src, (str, os.PathLike)):
         inputs = [os.fspath(src)]
     else:
@@ -119,6 +134,8 @@ def compress(
         index_mode=index_mode,
         index_qualifiers=idx_q,
         train_dict=train_dict,
+        dna_codec=dna_codec,
+        repeat_dict=repeat_dict,
     )
 
 
@@ -170,8 +187,21 @@ def repack(
     threads: int = 0,
     index_mode: str = "compact",
     train_dict: bool = False,
+    dna_codec: str = "auto",
+    repeat_dict: bool | None = None,
 ) -> None:
-    """Repack an existing `.gbp` archive with new compression/index options."""
+    """Repack an existing `.gbp` archive with new compression/index options.
+
+    Args:
+        src: Source `.gbp` archive path.
+        dst: Destination path (`None` updates `src` atomically in place).
+        level: Zstd compression level (`1`–`22`, default `19`).
+        threads: Worker threads (`0` = auto-detect CPU cores).
+        index_mode: Search index mode (`"compact"` or `"none"`).
+        train_dict: Train a zstd dictionary across streams.
+        dna_codec: DNA codec (`"auto"`, `"2bit"`, or `"lz"`).
+        repeat_dict: Control the 2 Mbp DNA repeat dictionary (`None` follows `dna_codec`).
+    """
     repack_archive_py(
         os.fspath(src),
         os.fspath(dst) if dst is not None else None,
@@ -179,6 +209,8 @@ def repack(
         threads=threads,
         index_mode=index_mode,
         train_dict=train_dict,
+        dna_codec=dna_codec,
+        repeat_dict=repeat_dict,
     )
 
 

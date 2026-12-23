@@ -33,6 +33,8 @@ uv add "gbars[biopython]"  # optional: enables Record.to_biopython()
         index_mode="compact",            # or "none"
         index_qualifiers=["EC_number"],  # index extra qualifier names
         train_dict=False,                # set True for many small records
+        dna_codec="auto",                # "auto" ("lz" at level >= 10, "2bit" at <= 9), "2bit", or "lz"
+        repeat_dict=None,                # None = follow dna_codec; True/False forces repeat dict on/off
     )
 
     # Restore a single-file archive to a specific file path
@@ -158,14 +160,19 @@ uv add "gbars[biopython]"  # optional: enables Record.to_biopython()
 
 | Function | Purpose |
 |---|---|
-| `gbars.compress(src, dst, *, level=19, threads=0, index_mode="compact", index_qualifiers=None, train_dict=False)` | Compress one file path or a sequence of file paths into `dst`. |
+| `gbars.compress(src, dst, *, level=19, threads=0, index_mode="compact", index_qualifiers=None, train_dict=False, dna_codec="auto", repeat_dict=None)` | Compress one file path or a sequence of file paths into `dst`. |
 | `gbars.decompress(src, dst, *, threads=0)` | Extract `src` to `dst` (file path for single-file archive when `dst` is not an existing directory; directory otherwise). |
 | `gbars.open(path)` | Open a local `.gbp` archive (or dispatch a `scheme://` URI to an installed plugin). Use with a `with` block or call `.close()`. |
 | `gbars.merge(srcs, dst, *, level=19, threads=0, index_mode="compact")` | Merge multiple `.gbp` archives into `dst`. |
 | `gbars.append(archive, new_inputs, dst=None, *, level=19, threads=0)` | Append one or more flat files to `archive` (in place if `dst` is `None`). |
-| `gbars.repack(src, dst=None, *, level=19, threads=0, index_mode="compact", train_dict=False)` | Rebuild an archive with updated settings (in place if `dst` is `None`). |
+| `gbars.repack(src, dst=None, *, level=19, threads=0, index_mode="compact", train_dict=False, dna_codec="auto", repeat_dict=None)` | Rebuild an archive with updated settings (in place if `dst` is `None`). |
 | `gbars.validate(path)` | Validate a GenBank, GenPept, EMBL, or UniProt file and return a list of `Diagnostic` objects. |
 | `gbars.list_plugins()` | List installed `gbars.plugins` Python entry points. |
+
+**Sequence codec options (`compress` & `repack`):**
+
+- `dna_codec`: `"auto"` (default; uses `"2bit"` for `level <= 9` and `"lz"` for `level >= 10`), `"2bit"` (fast 2-bit ACGT packing), or `"lz"` (self-contained intra-chunk `DNA-LZ`).
+- `repeat_dict`: `None` (default; builds a 2 Mbp repeat dictionary automatically when `DNA-LZ` is enabled on multi-chunk inputs), `True`, or `False` to force enable or disable it.
 
 ### `Archive` query filters
 
