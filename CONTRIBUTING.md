@@ -53,3 +53,7 @@ Thank you for your interest in contributing to `gbars`!
 `gbars` is an implementation derived solely from public INSDC, NCBI GenBank (`gbrel.txt`), EMBL-EBI (`usrman.txt`), NCBI `gc.prt`, and UniProt flat-file specifications. Do not copy code from GPL-licensed parsers or proprietary implementations.
 
 All contributions must preserve exact byte-for-byte round-trip reconstruction when compressing and decompressing in the same format.
+
+## License
+
+This project carry a dual licensed under [MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE). Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

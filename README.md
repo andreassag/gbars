@@ -119,4 +119,4 @@ with gbars.open("ecoli.gbp") as arch:
 - **Full documentation:** <https://andreassag.github.io/gbars/> (quickstart, CLI reference, Python API, Nextflow/Snakemake templates, compatibility guide, benchmarks, `.gbp` format overview, and Rust API).
 - **Development:** Run `make setup` to install dependencies and git hooks, `make check` to run linters, tests, and audits, or `uv run --group docs mkdocs serve` to preview the docs locally. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Citation:** See [CITATION.cff](CITATION.cff) or use GitHub's *"Cite this repository"* button.
-- **License:** Dual licensed under [MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE).
+- **License:** Dual licensed under [MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE). Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
