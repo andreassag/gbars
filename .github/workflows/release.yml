@@ -17,75 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Verify tag matches Cargo.toml and pyproject.toml versions
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import sys
-          import tomllib
-
-          PEP440_RE = re.compile(
-              r"""\A
-              (?:(?P<epoch>\d+)!)?
-              (?P<release>\d+(?:\.\d+)*)
-              (?:[._-]?(?P<pre_l>alpha|beta|preview|pre|rc|a|b|c)(?:[._-]?(?P<pre_n>\d+))?)?
-              (?:-(?P<post_n1>\d+)|[._-]?(?P<post_l>post|rev|r)(?:[._-]?(?P<post_n2>\d+))?)?
-              (?:[._-]?(?P<dev_l>dev)(?:[._-]?(?P<dev_n>\d+))?)?
-              (?:\+(?P<local>[a-z0-9]+(?:[._-][a-z0-9]+)*))?
-              \Z""",
-              re.IGNORECASE | re.VERBOSE,
-          )
-          PRE_MAP = {
-              "a": "a",
-              "alpha": "a",
-              "b": "b",
-              "beta": "b",
-              "c": "rc",
-              "pre": "rc",
-              "preview": "rc",
-              "rc": "rc",
-          }
-
-          def normalize_version(raw: str, label: str) -> str:
-              m = PEP440_RE.match(raw)
-              if not m:
-                  sys.exit(f"Invalid version format for {label}: {raw!r}")
-              epoch = int(m.group("epoch") or 0)
-              release = ".".join(str(int(p)) for p in m.group("release").split("."))
-              parts = [f"{epoch}!{release}" if epoch else release]
-              if m.group("pre_l"):
-                  pre_l = PRE_MAP[m.group("pre_l").lower()]
-                  pre_n = int(m.group("pre_n") or 0)
-                  parts.append(f"{pre_l}{pre_n}")
-              if m.group("post_n1") is not None:
-                  parts.append(f".post{int(m.group('post_n1'))}")
-              elif m.group("post_l"):
-                  parts.append(f".post{int(m.group('post_n2') or 0)}")
-              if m.group("dev_l"):
-                  parts.append(f".dev{int(m.group('dev_n') or 0)}")
-              if m.group("local"):
-                  local = re.sub(r"[._-]+", ".", m.group("local").lower())
-                  parts.append(f"+{local}")
-              return "".join(parts)
-
-          tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
-          with open("Cargo.toml", "rb") as f:
-              cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
-          with open("pyproject.toml", "rb") as f:
-              py_ver = tomllib.load(f)["project"]["version"]
-
-          norm_tag = normalize_version(tag_ver, "tag")
-          norm_cargo = normalize_version(cargo_ver, "Cargo.toml")
-          norm_py = normalize_version(py_ver, "pyproject.toml")
-
-          print(
-              f"Tag={tag_ver} (norm={norm_tag}) "
-              f"Cargo={cargo_ver} (norm={norm_cargo}) "
-              f"Py={py_ver} (norm={norm_py})"
-          )
-          if not (norm_tag == norm_cargo == norm_py):
-              sys.exit("Version mismatch after PEP 440 normalization")
-          PY
+        run: python3 .github/scripts/verify-tag.py
 
   cli-binaries:
     needs: verify-tag
@@ -135,31 +67,17 @@ jobs:
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
         shell: bash
-        run: |
-          STAGE="gbars-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "$STAGE/completions"
-          cp "target/${{ matrix.target }}/release/gbars" "$STAGE/"
-          cp LICENSE-APACHE LICENSE-MIT README.md "$STAGE/"
-          if [ "${{ matrix.native_completions }}" = "true" ]; then
-            "$STAGE/gbars" completions bash > "$STAGE/completions/gbars.bash"
-            "$STAGE/gbars" completions zsh  > "$STAGE/completions/_gbars"
-            "$STAGE/gbars" completions fish > "$STAGE/completions/gbars.fish"
-          fi
-          mkdir -p release-assets
-          tar -czf "release-assets/${STAGE}.tar.gz" "$STAGE"
+        env:
+          TARGET: ${{ matrix.target }}
+          NATIVE_COMPLETIONS: ${{ matrix.native_completions }}
+        run: bash .github/scripts/package-unix.sh
       - name: Package Windows archive
         if: matrix.archive == 'zip'
         shell: pwsh
-        run: |
-          $stage = "gbars-${env:GITHUB_REF_NAME}-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "$stage/completions" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/gbars.exe" "$stage/"
-          Copy-Item "LICENSE-APACHE", "LICENSE-MIT", "README.md" "$stage/"
-          if ("${{ matrix.native_completions }}" -eq "true") {
-            & "$stage/gbars.exe" completions powershell | Out-File -Encoding utf8 "$stage/completions/_gbars.ps1"
-          }
-          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
-          Compress-Archive -Path "$stage" -DestinationPath "release-assets/${stage}.zip"
+        env:
+          TARGET: ${{ matrix.target }}
+          NATIVE_COMPLETIONS: ${{ matrix.native_completions }}
+        run: ./.github/scripts/package-windows.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.target }}
