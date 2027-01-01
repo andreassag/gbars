@@ -3,14 +3,14 @@ set -euo pipefail
 
 # Prevent GitHub Actions from automatically disabling scheduled workflows after
 # 60 days of repository inactivity by recording a lightweight empty commit on
-# the default branch and re-enabling any workflows disabled by inactivity.
+# the keep-alive branch and re-enabling any workflows disabled by inactivity.
 
 DRY_RUN="${DRY_RUN:-false}"
 if [ "${1:-}" = "--dry-run" ] || [ "${ACT:-}" = "true" ]; then
   DRY_RUN="true"
 fi
 
-TARGET_BRANCH="${KEEPALIVE_BRANCH:-${GITHUB_REF_NAME:-main}}"
+TARGET_BRANCH="${KEEPALIVE_BRANCH:-keep-alive}"
 REPO="${GITHUB_REPOSITORY:-}"
 
 re_enable_workflows() {
@@ -25,8 +25,7 @@ re_enable_workflows() {
   fi
 
   local disabled_ids
-  disabled_ids="$(gh api "repos/${REPO}/actions/workflows" \
-    --jq '.workflows[] | select(.state == "disabled_inactivity") | .id')"
+  disabled_ids="$(gh api "repos/${REPO}/actions/workflows"     --jq '.workflows[] | select(.state == "disabled_inactivity") | .id')"
 
   if [ -z "${disabled_ids}" ]; then
     echo "No workflows disabled due to inactivity."
@@ -48,8 +47,18 @@ push_keepalive_commit() {
   git config user.name "github-actions[bot]"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+  local remote_ref
+  remote_ref="$(git ls-remote --heads origin "${TARGET_BRANCH}")"
+  if [ -n "${remote_ref}" ]; then
+    git fetch --depth=1 origin "${TARGET_BRANCH}"
+    git checkout -B "${TARGET_BRANCH}" FETCH_HEAD
+  else
+    git checkout --orphan "${TARGET_BRANCH}"
+    git rm -rf .
+  fi
+
   git commit --allow-empty -m "chore: keep repository workflows active [skip ci]"
-  git push origin "HEAD:${TARGET_BRANCH}"
+  git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
 }
 
 re_enable_workflows
