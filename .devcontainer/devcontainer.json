@@ -10,7 +10,12 @@
     "ghcr.io/devcontainers-extra/features/actions-runner:1": {},
     "ghcr.io/devcontainers-extra/features/mkdocs:2": {},
     "ghcr.io/devcontainers-extra/features/pre-commit:2": {},
-    "ghcr.io/devcontainers-extra/features/uv:1": {}
+    "ghcr.io/devcontainers-extra/features/uv:1": {},
+    "ghcr.io/andreassag/features/rust-dev-tools:1": {
+      "cargoDenyVersion": "latest",
+      "cargoLlvmCovVersion": "latest",
+      "maturinVersion": "latest"
+    }
 	},
 	"onCreateCommand": "sudo mkdir -p \"$HOME/.local/bin\" && sudo chown -R \"$(id -u):$(id -g)\" \"$HOME/.local\"",
 	"updateContentCommand": "uv sync --all-groups",
